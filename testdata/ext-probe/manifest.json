@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "ggcef probe",
+  "version": "1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4eUCNsgAIQBz253aipcgZgHtFX2NufW1f//TvC2KzUoOCJc206rw/0TFzhvTq+Xmk3sS4BVhmnCVtI/GVWaNycydqt0gI45PjKZTTiQk9cka7aChSQSG5MFEEw1yZpx0/iTsjhaw2yy45X+eBeSg3ZCF6XX/SYnF9SnOzNvCJHD9qGtjbT2MVLxWpgxpNi0D1D5O1OB2BiDS9mvuYQztJR6DAWPAERfkrABFyyRE5F9TTXxiyWjHpC1dg8ropMp01ks7U/tvDqk28bEA0VNdses4gqXzApsnCL5spJnqcQKn5KS8bT34cED2/Fz6FTmWbfkTIqF33270bcl2EXWKpwIDAQAB",
+  "permissions": ["tabs", "storage", "scripting", "activeTab"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html" },
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["content.js"], "run_at": "document_end" }]
+}

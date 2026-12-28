@@ -1,0 +1,7 @@
+.{
+    .name = .ggcef,
+    .version = "0.0.0",
+    .fingerprint = 0xbd0bbd0c977e0527,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "helper", "scripts", "third_party/cef.lock", "LICENSE" },
+}

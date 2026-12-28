@@ -1,0 +1,3 @@
+# The CEF build the helper is compiled against and ships. Fetched by scripts/fetch-cef.sh.
+version 156.0.35+gee5e2fa+chromium-156.0.8078.149
+macosarm64 0e5581353f2afa0dcc514a11e64a69e3b168da04d5e85d92b8c820b69847d6fd

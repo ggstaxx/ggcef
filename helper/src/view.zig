@@ -1,0 +1,444 @@
+//! One off-screen browser and the handlers CEF calls for it.
+const std = @import("std");
+const api = @import("api.zig");
+const ref = @import("ref.zig");
+const str = @import("str.zig");
+const Host = @import("host.zig").Host;
+const c = api.c;
+
+const Browser = [*c]c.cef_browser_t;
+const Frame = [*c]c.cef_frame_t;
+
+/// What a frame message's pixels are preceded by.
+pub const FrameHeader = extern struct {
+    element: u32,
+    width: u32,
+    height: u32,
+    /// Where a popup (an open <select>) is, in the view's logical pixels.
+    x: i32,
+    y: i32,
+};
+
+/// A view or its popup. The host has one unacknowledged frame of each at most;
+/// what is painted meanwhile replaces the one waiting.
+const Element = struct {
+    in_flight: bool = false,
+    waiting: ?[]u8 = null,
+};
+
+pub const View = struct {
+    client: c.cef_client_t = undefined,
+    life: c.cef_life_span_handler_t = undefined,
+    load: c.cef_load_handler_t = undefined,
+    display: c.cef_display_handler_t = undefined,
+    render: c.cef_render_handler_t = undefined,
+    observer: c.cef_dev_tools_message_observer_t = undefined,
+    refs: ref.Count = .{},
+
+    host: *Host,
+    id: u32,
+    url: []const u8,
+    size: Size,
+    fps: c_int,
+    browser: Browser = null,
+    browser_host: [*c]c.cef_browser_host_t = null,
+    observing: [*c]c.cef_registration_t = null,
+    closing: bool = false,
+    popup: c.cef_rect_t = std.mem.zeroes(c.cef_rect_t),
+    elements: [2]Element = .{ .{}, .{} },
+
+    pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
+    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60 };
+
+    pub fn create(h: *Host, id: u32, p: Create) !*View {
+        const size: Size = .{ .width = p.width, .height = p.height, .scale = p.scale };
+        try checkSize(size);
+        const url = try h.gpa.dupe(u8, p.url);
+        errdefer h.gpa.free(url);
+        const v = try h.gpa.create(View);
+        v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps };
+        inline for (.{ "client", "life", "load", "display", "render", "observer" }) |f| ref.init(View, f, v);
+        v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
+        v.client.get_load_handler = getter("load", c.cef_load_handler_t);
+        v.client.get_display_handler = getter("display", c.cef_display_handler_t);
+        v.client.get_render_handler = getter("render", c.cef_render_handler_t);
+        v.life.on_after_created = onAfterCreated;
+        v.life.on_before_close = onBeforeClose;
+        v.life.on_before_popup = onBeforePopup;
+        v.load.on_loading_state_change = onLoadingState;
+        v.load.on_load_error = onLoadError;
+        v.display.on_address_change = onAddress;
+        v.display.on_title_change = onTitle;
+        v.display.on_console_message = onConsole;
+        v.display.on_cursor_change = onCursor;
+        v.render.get_view_rect = getViewRect;
+        v.render.get_screen_info = getScreenInfo;
+        v.render.on_popup_show = onPopupShow;
+        v.render.on_popup_size = onPopupSize;
+        v.render.on_paint = onPaint;
+        v.observer.on_dev_tools_message = onCdp;
+        return v;
+    }
+
+    /// Asks CEF for the browser. onAfterCreated follows.
+    pub fn open(v: *View) !void {
+        var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
+        info.size = @sizeOf(c.cef_window_info_t);
+        info.windowless_rendering_enabled = 1;
+        info.runtime_style = c.CEF_RUNTIME_STYLE_ALLOY;
+        var settings: c.cef_browser_settings_t = std.mem.zeroes(c.cef_browser_settings_t);
+        settings.size = @sizeOf(c.cef_browser_settings_t);
+        settings.windowless_frame_rate = v.fps;
+        settings.background_color = 0xffffffff;
+        var url = str.from(v.url);
+        defer str.clear(&url);
+        if (api.call("cef_browser_host_create_browser", .{ &info, ref.retain(&v.client), &url, &settings, null, null }) == 0)
+            return error.CreateFailed;
+    }
+
+    pub fn destroy(v: *View) void {
+        const gpa = v.host.gpa;
+        for (v.elements) |e| if (e.waiting) |w| gpa.free(w);
+        gpa.free(v.url);
+        gpa.destroy(v);
+    }
+
+    /// Closes the browser, or has onAfterCreated do so if CEF is still making it.
+    pub fn close(v: *View) void {
+        v.closing = true;
+        if (v.browser_host != null) v.browser_host.*.close_browser.?(v.browser_host, 1);
+    }
+
+    pub fn sendCdp(v: *View, message: []const u8) void {
+        if (v.browser_host == null) return;
+        _ = v.browser_host.*.send_dev_tools_message.?(v.browser_host, message.ptr, message.len);
+    }
+
+    fn checkSize(s: Size) !void {
+        if (s.width == 0 or s.height == 0 or s.width > 16384 or s.height > 16384) return error.BadSize;
+        if (!(s.scale >= 0.25 and s.scale <= 8)) return error.BadScale;
+    }
+
+    // ---- commands ----
+
+    /// Each is a method of the protocol, with its parameters.
+    pub const Commands = struct {
+        const None = struct {};
+
+        pub fn close(v: *View, _: None) !void {
+            v.close();
+        }
+        pub fn load_url(v: *View, p: struct { url: []const u8 }) !void {
+            const f = (try ready(v)).*.get_main_frame.?(v.browser) orelse return error.NoFrame;
+            defer ref.release(f);
+            var url = str.from(p.url);
+            defer str.clear(&url);
+            f.*.load_url.?(f, &url);
+        }
+        pub fn back(v: *View, _: None) !void {
+            (try ready(v)).*.go_back.?(v.browser);
+        }
+        pub fn forward(v: *View, _: None) !void {
+            (try ready(v)).*.go_forward.?(v.browser);
+        }
+        pub fn reload(v: *View, p: struct { ignore_cache: bool = false }) !void {
+            const b = try ready(v);
+            if (p.ignore_cache) b.*.reload_ignore_cache.?(b) else b.*.reload.?(b);
+        }
+        pub fn stop(v: *View, _: None) !void {
+            (try ready(v)).*.stop_load.?(v.browser);
+        }
+        pub fn resize(v: *View, p: Size) !void {
+            _ = try ready(v);
+            try checkSize(p);
+            const scaled = p.scale != v.size.scale;
+            v.size = p;
+            if (scaled) v.browser_host.*.notify_screen_info_changed.?(v.browser_host);
+            v.browser_host.*.was_resized.?(v.browser_host);
+        }
+        pub fn set_hidden(v: *View, p: struct { hidden: bool }) !void {
+            _ = try ready(v);
+            v.browser_host.*.was_hidden.?(v.browser_host, @intFromBool(p.hidden));
+        }
+        pub fn set_focus(v: *View, p: struct { focus: bool }) !void {
+            _ = try ready(v);
+            v.browser_host.*.set_focus.?(v.browser_host, @intFromBool(p.focus));
+        }
+        pub fn frame_ack(v: *View, p: struct { element: u1 = 0 }) !void {
+            const e = &v.elements[p.element];
+            e.in_flight = false;
+            if (e.waiting) |body| {
+                e.waiting = null;
+                v.sendFrame(e, body);
+            }
+        }
+        pub fn mouse_move(v: *View, p: struct { x: c_int, y: c_int, modifiers: u32 = 0, leave: bool = false }) !void {
+            _ = try ready(v);
+            const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
+            v.browser_host.*.send_mouse_move_event.?(v.browser_host, &ev, @intFromBool(p.leave));
+        }
+        pub fn mouse_button(v: *View, p: struct {
+            x: c_int,
+            y: c_int,
+            modifiers: u32 = 0,
+            button: enum { left, middle, right },
+            up: bool,
+            clicks: c_int = 1,
+        }) !void {
+            _ = try ready(v);
+            const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
+            const button = switch (p.button) {
+                .left => c.MBT_LEFT,
+                .middle => c.MBT_MIDDLE,
+                .right => c.MBT_RIGHT,
+            };
+            v.browser_host.*.send_mouse_click_event.?(v.browser_host, &ev, @intCast(button), @intFromBool(p.up), p.clicks);
+        }
+        pub fn mouse_wheel(v: *View, p: struct { x: c_int, y: c_int, modifiers: u32 = 0, dx: c_int = 0, dy: c_int = 0 }) !void {
+            _ = try ready(v);
+            const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
+            v.browser_host.*.send_mouse_wheel_event.?(v.browser_host, &ev, p.dx, p.dy);
+        }
+        pub fn key(v: *View, p: struct {
+            type: enum { rawdown, up, char },
+            modifiers: u32 = 0,
+            windows_key_code: c_int = 0,
+            native_key_code: c_int = 0,
+            character: u16 = 0,
+            unmodified_character: u16 = 0,
+        }) !void {
+            _ = try ready(v);
+            var ev: c.cef_key_event_t = std.mem.zeroes(c.cef_key_event_t);
+            ev.size = @sizeOf(c.cef_key_event_t);
+            ev.type = @intCast(switch (p.type) {
+                .rawdown => c.KEYEVENT_RAWKEYDOWN,
+                .up => c.KEYEVENT_KEYUP,
+                .char => c.KEYEVENT_CHAR,
+            });
+            ev.modifiers = p.modifiers;
+            ev.windows_key_code = p.windows_key_code;
+            ev.native_key_code = p.native_key_code;
+            ev.character = p.character;
+            ev.unmodified_character = p.unmodified_character;
+            v.browser_host.*.send_key_event.?(v.browser_host, &ev);
+        }
+        /// The composing text, with the caret at `cursor` UTF-16 units into it.
+        pub fn ime_set_composition(v: *View, p: struct { text: []const u8, cursor: u32 }) !void {
+            _ = try ready(v);
+            var text = str.from(p.text);
+            defer str.clear(&text);
+            const caret: c.cef_range_t = .{ .from = p.cursor, .to = p.cursor };
+            const none: c.cef_range_t = .{ .from = std.math.maxInt(u32), .to = std.math.maxInt(u32) };
+            v.browser_host.*.ime_set_composition.?(v.browser_host, &text, 0, null, &none, &caret);
+        }
+        pub fn ime_commit(v: *View, p: struct { text: []const u8 }) !void {
+            _ = try ready(v);
+            var text = str.from(p.text);
+            defer str.clear(&text);
+            const none: c.cef_range_t = .{ .from = std.math.maxInt(u32), .to = std.math.maxInt(u32) };
+            v.browser_host.*.ime_commit_text.?(v.browser_host, &text, &none, 0);
+        }
+        pub fn ime_cancel(v: *View, _: None) !void {
+            _ = try ready(v);
+            v.browser_host.*.ime_cancel_composition.?(v.browser_host);
+        }
+    };
+
+    fn ready(v: *View) !Browser {
+        return if (v.browser == null or v.closing) error.NotOpen else v.browser;
+    }
+
+    // ---- handlers ----
+
+    fn getter(comptime field: []const u8, comptime T: type) *const fn ([*c]c.cef_client_t) callconv(.c) [*c]T {
+        return struct {
+            fn get(self: [*c]c.cef_client_t) callconv(.c) [*c]T {
+                return ref.retain(&@field(ref.parent(View, "client", self), field));
+            }
+        }.get;
+    }
+
+    fn event(v: *View, name: []const u8, params: anytype) void {
+        v.host.event(v.id, name, params);
+    }
+
+    /// Sends {field: s} as an event.
+    fn textEvent(v: *View, name: []const u8, comptime field: []const u8, s: [*c]const c.cef_string_t) void {
+        const t = str.toUtf8(v.host.gpa, s) catch return;
+        defer v.host.gpa.free(t);
+        var params: @Struct(.auto, null, &.{field}, &.{[]const u8}, &.{.{}}) = undefined;
+        @field(params, field) = t;
+        v.event(name, params);
+    }
+
+    fn onAfterCreated(self: [*c]c.cef_life_span_handler_t, b: Browser) callconv(.c) void {
+        const v = ref.parent(View, "life", self);
+        v.browser = b; // keeps the argument's reference
+        v.browser_host = b.*.get_host.?(b);
+        v.observing = v.browser_host.*.add_dev_tools_message_observer.?(v.browser_host, ref.retain(&v.observer));
+        if (v.closing) return v.close();
+        v.event("opened", .{});
+    }
+
+    fn onBeforeClose(self: [*c]c.cef_life_span_handler_t, b: Browser) callconv(.c) void {
+        ref.release(b);
+        const v = ref.parent(View, "life", self);
+        // These hold the view, through the client and the observer.
+        ref.release(v.observing);
+        ref.release(v.browser_host);
+        ref.release(v.browser);
+        v.observing = null;
+        v.browser_host = null;
+        v.browser = null;
+        v.host.viewClosed(v.id);
+        ref.release(&v.client); // the host's own reference
+    }
+
+    /// The host decides what a new window is, so none is opened here.
+    fn onBeforePopup(
+        self: [*c]c.cef_life_span_handler_t,
+        b: Browser,
+        f: Frame,
+        _: c_int,
+        url: [*c]const c.cef_string_t,
+        _: [*c]const c.cef_string_t,
+        disposition: c.cef_window_open_disposition_t,
+        gesture: c_int,
+        _: [*c]const c.cef_popup_features_t,
+        _: [*c]c.cef_window_info_t,
+        _: [*c][*c]c.cef_client_t,
+        _: [*c]c.cef_browser_settings_t,
+        _: [*c][*c]c.cef_dictionary_value_t,
+        _: [*c]c_int,
+    ) callconv(.c) c_int {
+        ref.release(b);
+        ref.release(f);
+        const v = ref.parent(View, "life", self);
+        const t = str.toUtf8(v.host.gpa, url) catch return 1;
+        defer v.host.gpa.free(t);
+        v.event("popup", .{ .url = t, .disposition = disposition, .user_gesture = gesture != 0 });
+        return 1;
+    }
+
+    fn onLoadingState(self: [*c]c.cef_load_handler_t, b: Browser, loading: c_int, back: c_int, forward: c_int) callconv(.c) void {
+        ref.release(b);
+        ref.parent(View, "load", self).event("loading", .{
+            .loading = loading != 0,
+            .can_go_back = back != 0,
+            .can_go_forward = forward != 0,
+        });
+    }
+
+    fn onLoadError(self: [*c]c.cef_load_handler_t, b: Browser, f: Frame, code: c.cef_errorcode_t, text: [*c]const c.cef_string_t, url: [*c]const c.cef_string_t) callconv(.c) void {
+        ref.release(b);
+        defer ref.release(f);
+        if (f.*.is_main.?(f) == 0) return;
+        const v = ref.parent(View, "load", self);
+        const gpa = v.host.gpa;
+        const t = str.toUtf8(gpa, text) catch return;
+        defer gpa.free(t);
+        const u = str.toUtf8(gpa, url) catch return;
+        defer gpa.free(u);
+        v.event("load_error", .{ .code = code, .text = t, .url = u });
+    }
+
+    fn onAddress(self: [*c]c.cef_display_handler_t, b: Browser, f: Frame, url: [*c]const c.cef_string_t) callconv(.c) void {
+        ref.release(b);
+        defer ref.release(f);
+        if (f.*.is_main.?(f) != 0) ref.parent(View, "display", self).textEvent("url", "url", url);
+    }
+
+    fn onTitle(self: [*c]c.cef_display_handler_t, b: Browser, title: [*c]const c.cef_string_t) callconv(.c) void {
+        ref.release(b);
+        ref.parent(View, "display", self).textEvent("title", "title", title);
+    }
+
+    fn onConsole(self: [*c]c.cef_display_handler_t, b: Browser, level: c.cef_log_severity_t, message: [*c]const c.cef_string_t, source: [*c]const c.cef_string_t, line: c_int) callconv(.c) c_int {
+        ref.release(b);
+        const v = ref.parent(View, "display", self);
+        const gpa = v.host.gpa;
+        const m = str.toUtf8(gpa, message) catch return 1;
+        defer gpa.free(m);
+        const s = str.toUtf8(gpa, source) catch return 1;
+        defer gpa.free(s);
+        v.event("console", .{ .level = level, .message = m, .source = s, .line = line });
+        return 1;
+    }
+
+    fn onCursor(self: [*c]c.cef_display_handler_t, b: Browser, _: c.cef_cursor_handle_t, kind: c.cef_cursor_type_t, _: [*c]const c.cef_cursor_info_t) callconv(.c) c_int {
+        ref.release(b);
+        ref.parent(View, "display", self).event("cursor", .{ .type = kind });
+        return 1;
+    }
+
+    fn getViewRect(self: [*c]c.cef_render_handler_t, b: Browser, rect: [*c]c.cef_rect_t) callconv(.c) void {
+        ref.release(b);
+        const s = ref.parent(View, "render", self).size;
+        rect.* = .{ .x = 0, .y = 0, .width = s.width, .height = s.height };
+    }
+
+    fn getScreenInfo(self: [*c]c.cef_render_handler_t, b: Browser, info: [*c]c.cef_screen_info_t) callconv(.c) c_int {
+        ref.release(b);
+        const s = ref.parent(View, "render", self).size;
+        const rect: c.cef_rect_t = .{ .x = 0, .y = 0, .width = s.width, .height = s.height };
+        info.*.device_scale_factor = s.scale;
+        info.*.depth = 24;
+        info.*.depth_per_component = 8;
+        info.*.is_monochrome = 0;
+        info.*.rect = rect;
+        info.*.available_rect = rect;
+        return 1;
+    }
+
+    fn onPopupShow(self: [*c]c.cef_render_handler_t, b: Browser, show: c_int) callconv(.c) void {
+        ref.release(b);
+        const v = ref.parent(View, "render", self);
+        if (show != 0) return;
+        const e = &v.elements[1];
+        if (e.waiting) |w| v.host.gpa.free(w);
+        e.waiting = null;
+        v.event("popup_hidden", .{});
+    }
+
+    fn onPopupSize(self: [*c]c.cef_render_handler_t, b: Browser, rect: [*c]const c.cef_rect_t) callconv(.c) void {
+        ref.release(b);
+        ref.parent(View, "render", self).popup = rect.*;
+    }
+
+    fn onPaint(self: [*c]c.cef_render_handler_t, b: Browser, kind: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, pixels: ?*const anyopaque, width: c_int, height: c_int) callconv(.c) void {
+        ref.release(b);
+        const v = ref.parent(View, "render", self);
+        const popup = kind == c.PET_POPUP;
+        const head: FrameHeader = .{
+            .element = @intFromBool(popup),
+            .width = @intCast(width),
+            .height = @intCast(height),
+            .x = if (popup) v.popup.x else 0,
+            .y = if (popup) v.popup.y else 0,
+        };
+        const n = @as(usize, head.width) * head.height * 4;
+        const gpa = v.host.gpa;
+        const body = gpa.alloc(u8, @sizeOf(FrameHeader) + n) catch return;
+        @memcpy(body[0..@sizeOf(FrameHeader)], std.mem.asBytes(&head));
+        @memcpy(body[@sizeOf(FrameHeader)..], @as([*]const u8, @ptrCast(pixels.?))[0..n]);
+
+        const e = &v.elements[head.element];
+        if (!e.in_flight) return v.sendFrame(e, body);
+        if (e.waiting) |w| gpa.free(w);
+        e.waiting = body;
+    }
+
+    fn sendFrame(v: *View, e: *Element, body: []u8) void {
+        e.in_flight = true;
+        v.host.socket.send(.frame, v.id, body);
+    }
+
+    /// Everything DevTools says to this view, results and events alike.
+    fn onCdp(self: [*c]c.cef_dev_tools_message_observer_t, b: Browser, message: ?*const anyopaque, len: usize) callconv(.c) c_int {
+        ref.release(b);
+        const v = ref.parent(View, "observer", self);
+        const body = v.host.gpa.dupe(u8, @as([*]const u8, @ptrCast(message.?))[0..len]) catch return 1;
+        v.host.socket.send(.cdp, v.id, body);
+        return 1;
+    }
+};

@@ -1,0 +1,351 @@
+// Package ggcef runs Chromium in a helper process and drives its off-screen
+// views. The package itself is pure Go; Chromium is only in the helper.
+package ggcef
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ErrClosed is returned once the helper or the view is gone.
+var ErrClosed = errors.New("ggcef: closed")
+
+// Options configure a helper process.
+type Options struct {
+	// App is the path of ggcef.app.
+	App string
+	// DataDir holds the browser profile. One process may use it at a time.
+	// Empty keeps the profile in memory.
+	DataDir string
+	// Extensions are the directories of unpacked extensions to load.
+	Extensions []string
+	// KeychainService and KeychainAccount name the item that holds the key
+	// cookies are encrypted with. Empty uses Chromium's.
+	KeychainService, KeychainAccount string
+	// MockKeychain encrypts with a fixed key and leaves the keychain alone. For tests.
+	MockKeychain bool
+	LogFile      string
+	// Args are further Chromium switches.
+	Args []string
+	// Stderr receives the helper's stderr. Nil discards it.
+	Stderr io.Writer
+}
+
+func (o Options) args() ([]string, error) {
+	var args []string
+	for flag, v := range map[string]string{
+		"--ggcef-data-dir": o.DataDir, "--ggcef-log-file": o.LogFile,
+		"--ggcef-keychain-service": o.KeychainService, "--ggcef-keychain-account": o.KeychainAccount,
+	} {
+		if v != "" {
+			args = append(args, flag+"="+v)
+		}
+	}
+	if len(o.Extensions) > 0 {
+		dirs := append([]string{companionDir(o.App)}, o.Extensions...)
+		for _, e := range dirs {
+			if strings.Contains(e, ",") {
+				return nil, fmt.Errorf("ggcef: extension path %q has a comma", e)
+			}
+		}
+		args = append(args, "--load-extension="+strings.Join(dirs, ","))
+	}
+	if o.MockKeychain {
+		args = append(args, "--use-mock-keychain")
+	}
+	return append(args, o.Args...), nil
+}
+
+// Process is a running helper.
+type Process struct {
+	Info Info
+
+	conn *os.File
+	cmd  *exec.Cmd
+	wmu  sync.Mutex
+
+	mu     sync.Mutex
+	views  map[uint32]*View
+	lastID uint32
+	calls  map[uint64]chan reply
+	callID uint64
+	ended  bool
+
+	extensions    bool
+	companionMu   sync.Mutex
+	companionView *View
+
+	tabsMu         sync.Mutex // serializes SetTabs; guards what follows
+	tabsScript     string
+	extensionViews []*extensionView
+	workers        map[string]string // DevTools target of a worker -> our session
+
+	done chan struct{} // closed when the helper has exited
+	err  error         // set before done closes
+}
+
+// Info is what the helper says of itself.
+type Info struct {
+	Protocol int    `json:"protocol"`
+	CEF      string `json:"cef"`
+	Chromium int    `json:"chromium"`
+}
+
+type reply struct{ err error }
+
+// Start runs the helper and waits until it can open views.
+func Start(ctx context.Context, o Options) (*Process, error) {
+	args, err := o.args()
+	if err != nil {
+		return nil, err
+	}
+	syscall.ForkLock.RLock()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err == nil {
+		syscall.CloseOnExec(fds[0])
+		syscall.CloseOnExec(fds[1])
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return nil, os.NewSyscallError("socketpair", err)
+	}
+	// Nonblocking, so that Close interrupts a read.
+	if err := syscall.SetNonblock(fds[0], true); err != nil {
+		syscall.Close(fds[0])
+		syscall.Close(fds[1])
+		return nil, err
+	}
+	conn, theirs := os.NewFile(uintptr(fds[0]), "ggcef"), os.NewFile(uintptr(fds[1]), "ggcef-helper")
+
+	cmd := exec.Command(filepath.Join(o.App, "Contents", "MacOS", "ggcef"), args...)
+	cmd.Env = append(os.Environ(), "GGCEF_FD=3")
+	cmd.ExtraFiles = []*os.File{theirs}
+	cmd.Stderr = o.Stderr
+	// Chromium's children may keep stderr open after the helper itself is gone.
+	cmd.WaitDelay = 2 * time.Second
+	err = cmd.Start()
+	theirs.Close()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("ggcef: start helper: %w", err)
+	}
+	p := &Process{
+		conn: conn, cmd: cmd, extensions: len(o.Extensions) > 0,
+		views: map[uint32]*View{}, calls: map[uint64]chan reply{},
+		done: make(chan struct{}),
+	}
+	ready := make(chan Info, 1)
+	go p.run(ready)
+	select {
+	case p.Info = <-ready:
+		if p.Info.Protocol != protocolVersion {
+			p.kill()
+			return nil, fmt.Errorf("ggcef: helper speaks protocol %d, not %d", p.Info.Protocol, protocolVersion)
+		}
+		return p, nil
+	case <-p.done:
+		return nil, fmt.Errorf("ggcef: helper exited before it was ready: %w", p.Err())
+	case <-ctx.Done():
+		p.kill()
+		return nil, ctx.Err()
+	}
+}
+
+// Done is closed when the helper has exited, for whatever reason.
+func (p *Process) Done() <-chan struct{} { return p.done }
+
+// Err says why the helper exited: ErrClosed after a Close. It is nil until Done.
+func (p *Process) Err() error {
+	select {
+	case <-p.done:
+		return p.err
+	default:
+		return nil
+	}
+}
+
+// Close closes every view and ends the helper. It kills a helper that has not
+// exited when ctx ends.
+func (p *Process) Close(ctx context.Context) error {
+	p.post(0, "shutdown", nil)
+	select {
+	case <-p.done:
+		if errors.Is(p.err, ErrClosed) {
+			return nil
+		}
+		return p.err
+	case <-ctx.Done():
+		p.kill()
+		return ctx.Err()
+	}
+}
+
+func (p *Process) kill() {
+	_ = p.cmd.Process.Kill()
+	<-p.done
+}
+
+func (p *Process) run(ready chan<- Info) {
+	readErr := p.read(ready)
+	p.conn.Close() // the helper exits by itself when it loses its host
+	waitErr := p.cmd.Wait()
+	switch {
+	case errors.Is(readErr, errMalformed):
+		p.err = readErr
+	case waitErr != nil:
+		p.err = fmt.Errorf("ggcef: helper: %w", waitErr)
+	default:
+		p.err = ErrClosed
+	}
+	p.mu.Lock()
+	p.ended = true
+	views := p.views
+	p.views = nil
+	p.mu.Unlock()
+	close(p.done)
+	for _, v := range views {
+		v.closed()
+	}
+}
+
+func (p *Process) read(ready chan<- Info) error {
+	for {
+		m, err := readMessage(p.conn)
+		if err != nil {
+			return err
+		}
+		if m.kind == kindControl {
+			var c struct {
+				ID     uint64          `json:"id"`
+				Error  string          `json:"error"`
+				Event  string          `json:"event"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(m.body, &c); err != nil {
+				return fmt.Errorf("%w: %v", errMalformed, err)
+			}
+			switch {
+			case c.Event == "ready":
+				var i Info
+				if err := json.Unmarshal(c.Params, &i); err != nil {
+					return fmt.Errorf("%w: %v", errMalformed, err)
+				}
+				ready <- i
+			case c.Event != "":
+				if v := p.view(m.view); v != nil {
+					v.event(c.Event, c.Params)
+				}
+			default:
+				p.mu.Lock()
+				ch := p.calls[c.ID]
+				delete(p.calls, c.ID)
+				p.mu.Unlock()
+				if ch != nil {
+					var r reply
+					if c.Error != "" {
+						r.err = fmt.Errorf("ggcef: %s", c.Error)
+					}
+					ch <- r
+				}
+			}
+			continue
+		}
+		v := p.view(m.view)
+		if v == nil {
+			continue
+		}
+		if m.kind == kindCDP {
+			v.cdp(m.body)
+			continue
+		}
+		f, err := parseFrame(m.body)
+		if err != nil {
+			return err
+		}
+		v.frame(f)
+	}
+}
+
+func (p *Process) view(id uint32) *View {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.views[id]
+}
+
+func (p *Process) forget(id uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.views, id)
+}
+
+func (p *Process) send(m message) error {
+	b := appendMessage(make([]byte, 0, headerLen+len(m.body)), m)
+	p.wmu.Lock()
+	defer p.wmu.Unlock()
+	if _, err := p.conn.Write(b); err != nil {
+		return ErrClosed
+	}
+	return nil
+}
+
+type request struct {
+	ID     uint64 `json:"id,omitempty"`
+	Method string `json:"method"`
+	Params any    `json:"params,omitempty"`
+}
+
+// post sends a command nobody waits for.
+func (p *Process) post(view uint32, method string, params any) error {
+	return p.sendRequest(view, request{Method: method, Params: params})
+}
+
+func (p *Process) sendRequest(view uint32, r request) error {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
+		return err
+	}
+	return p.send(message{kind: kindControl, view: view, body: b.Bytes()})
+}
+
+// call sends a command and waits for the helper to have run it.
+func (p *Process) call(ctx context.Context, view uint32, method string, params any) error {
+	ch := make(chan reply, 1)
+	p.mu.Lock()
+	if p.ended {
+		p.mu.Unlock()
+		return ErrClosed
+	}
+	p.callID++
+	id := p.callID
+	p.calls[id] = ch
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		delete(p.calls, id)
+		p.mu.Unlock()
+	}()
+	if err := p.sendRequest(view, request{ID: id, Method: method, Params: params}); err != nil {
+		return err
+	}
+	select {
+	case r := <-ch:
+		return r.err
+	case <-p.done:
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

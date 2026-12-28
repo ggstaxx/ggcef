@@ -1,0 +1,437 @@
+package ggcef
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+)
+
+// ViewOptions are a new view's.
+type ViewOptions struct {
+	URL           string
+	Width, Height int     // in logical pixels
+	Scale         float64 // physical pixels per logical one; 0 is 1
+	FPS           int     // the most frames per second; 0 is 60
+	Handler       Handler
+}
+
+// Handler receives what happens in a view. Its functions run one at a time on
+// the goroutine that reads from the helper, so they must not wait for the
+// helper: no CDP or NewView in them. Any may be nil.
+type Handler struct {
+	// Frame gets each painted frame, which is its to keep. The next one is
+	// painted when it returns, so a slow Frame lowers the frame rate only.
+	Frame       func(Frame)
+	PopupHidden func()
+	URL         func(string)
+	Title       func(string)
+	Loading     func(Loading)
+	LoadError   func(LoadError)
+	Console     func(Console)
+	Cursor      func(CursorType)
+	// Popup is told of a window the page wanted to open. None was opened.
+	Popup func(Popup)
+	// CDPEvent gets the events of the DevTools domains enabled over CDP.
+	CDPEvent func(method string, params json.RawMessage)
+	// Closed is the last call.
+	Closed func()
+}
+
+type Loading struct {
+	Loading      bool `json:"loading"`
+	CanGoBack    bool `json:"can_go_back"`
+	CanGoForward bool `json:"can_go_forward"`
+}
+
+type LoadError struct {
+	Code int    `json:"code"` // a Chromium net error
+	Text string `json:"text"`
+	URL  string `json:"url"`
+}
+
+type Console struct {
+	Level   int    `json:"level"`
+	Message string `json:"message"`
+	Source  string `json:"source"`
+	Line    int    `json:"line"`
+}
+
+type Popup struct {
+	URL         string `json:"url"`
+	Disposition int    `json:"disposition"`
+	UserGesture bool   `json:"user_gesture"`
+}
+
+// CursorType is CEF's cef_cursor_type_t.
+type CursorType int
+
+// View is an off-screen browser.
+type View struct {
+	p  *Process
+	id uint32
+	h  Handler
+
+	opened chan struct{}
+	done   chan struct{}
+
+	mu    sync.Mutex
+	calls map[int64]chan cdpReply
+	last  int64
+	tabID int // 0 until asked for
+}
+
+// NewView opens a view and waits until it can be driven.
+func (p *Process) NewView(ctx context.Context, o ViewOptions) (*View, error) {
+	v := &View{
+		p: p, h: o.Handler,
+		opened: make(chan struct{}), done: make(chan struct{}),
+		calls: map[int64]chan cdpReply{},
+	}
+	p.mu.Lock()
+	if p.ended {
+		p.mu.Unlock()
+		return nil, ErrClosed
+	}
+	p.lastID++
+	v.id = p.lastID
+	p.views[v.id] = v
+	p.mu.Unlock()
+
+	params := map[string]any{"width": o.Width, "height": o.Height}
+	if o.URL != "" {
+		params["url"] = o.URL
+	}
+	if o.Scale != 0 {
+		params["scale"] = o.Scale
+	}
+	if o.FPS != 0 {
+		params["fps"] = o.FPS
+	}
+	if err := p.call(ctx, v.id, "create", params); err != nil {
+		// A create that was only given up on may still succeed.
+		if ctx.Err() != nil {
+			_ = v.Close()
+		} else {
+			p.forget(v.id)
+		}
+		return nil, err
+	}
+	select {
+	case <-v.opened:
+		return v, nil
+	case <-v.done:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		_ = v.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// Done is closed when the view has closed.
+func (v *View) Done() <-chan struct{} { return v.done }
+
+func (v *View) post(method string, params any) error {
+	select {
+	case <-v.done:
+		return ErrClosed
+	default:
+		return v.p.post(v.id, method, params)
+	}
+}
+
+func (v *View) Close() error             { return v.post("close", nil) }
+func (v *View) LoadURL(url string) error { return v.post("load_url", map[string]any{"url": url}) }
+func (v *View) Back() error              { return v.post("back", nil) }
+func (v *View) Forward() error           { return v.post("forward", nil) }
+func (v *View) Stop() error              { return v.post("stop", nil) }
+func (v *View) Reload(ignoreCache bool) error {
+	return v.post("reload", map[string]any{"ignore_cache": ignoreCache})
+}
+
+// Resize sets the size in logical pixels and the scale.
+func (v *View) Resize(width, height int, scale float64) error {
+	return v.post("resize", map[string]any{"width": width, "height": height, "scale": scale})
+}
+
+// SetHidden stops the painting of a view that can not be seen.
+func (v *View) SetHidden(hidden bool) error {
+	return v.post("set_hidden", map[string]any{"hidden": hidden})
+}
+
+func (v *View) SetFocus(focus bool) error {
+	return v.post("set_focus", map[string]any{"focus": focus})
+}
+
+// Modifiers are CEF's EVENTFLAG bits: the keys and mouse buttons held.
+type Modifiers uint32
+
+const (
+	ModShift        Modifiers = 1 << 1
+	ModControl      Modifiers = 1 << 2
+	ModAlt          Modifiers = 1 << 3
+	ModLeftButton   Modifiers = 1 << 4
+	ModMiddleButton Modifiers = 1 << 5
+	ModRightButton  Modifiers = 1 << 6
+	ModCommand      Modifiers = 1 << 7
+)
+
+type Button string
+
+const (
+	ButtonLeft   Button = "left"
+	ButtonMiddle Button = "middle"
+	ButtonRight  Button = "right"
+)
+
+// MouseEvent positions are in logical pixels.
+type MouseEvent struct {
+	X         int       `json:"x"`
+	Y         int       `json:"y"`
+	Modifiers Modifiers `json:"modifiers"`
+}
+
+func (v *View) MouseMove(e MouseEvent) error { return v.post("mouse_move", e) }
+
+func (v *View) MouseLeave(e MouseEvent) error {
+	return v.post("mouse_move", struct {
+		MouseEvent
+		Leave bool `json:"leave"`
+	}{e, true})
+}
+
+func (v *View) MouseButton(e MouseEvent, b Button, up bool, clicks int) error {
+	return v.post("mouse_button", struct {
+		MouseEvent
+		Button Button `json:"button"`
+		Up     bool   `json:"up"`
+		Clicks int    `json:"clicks"`
+	}{e, b, up, clicks})
+}
+
+func (v *View) MouseWheel(e MouseEvent, dx, dy int) error {
+	return v.post("mouse_wheel", struct {
+		MouseEvent
+		DX int `json:"dx"`
+		DY int `json:"dy"`
+	}{e, dx, dy})
+}
+
+type KeyEventType string
+
+const (
+	KeyRawDown KeyEventType = "rawdown"
+	KeyUp      KeyEventType = "up"
+	KeyChar    KeyEventType = "char"
+)
+
+// KeyEvent is a key going down or up, or a UTF-16 unit it typed.
+type KeyEvent struct {
+	Type                KeyEventType `json:"type"`
+	Modifiers           Modifiers    `json:"modifiers"`
+	WindowsKeyCode      int          `json:"windows_key_code"`
+	NativeKeyCode       int          `json:"native_key_code"`
+	Character           uint16       `json:"character"`
+	UnmodifiedCharacter uint16       `json:"unmodified_character"`
+}
+
+func (v *View) Key(e KeyEvent) error { return v.post("key", e) }
+
+// SetComposition shows text the input method is still composing, with the
+// caret cursor UTF-16 units into it.
+func (v *View) SetComposition(text string, cursor int) error {
+	return v.post("ime_set_composition", map[string]any{"text": text, "cursor": cursor})
+}
+
+// CommitText ends the composition, if any, with text.
+func (v *View) CommitText(text string) error {
+	return v.post("ime_commit", map[string]any{"text": text})
+}
+
+func (v *View) CancelComposition() error { return v.post("ime_cancel", nil) }
+
+// CDPError is a failure DevTools reports for a method.
+type CDPError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *CDPError) Error() string { return fmt.Sprintf("ggcef: cdp: %s (%d)", e.Message, e.Code) }
+
+type cdpReply struct {
+	result json.RawMessage
+	err    *CDPError
+}
+
+// CDP runs a method of the Chrome DevTools Protocol on the view and stores its
+// result in result unless that is nil.
+func (v *View) CDP(ctx context.Context, method string, params, result any) error {
+	return v.cdpSession(ctx, "", method, params, result)
+}
+
+// cdpSession is CDP on another target the view is attached to.
+func (v *View) cdpSession(ctx context.Context, session, method string, params, result any) error {
+	ch := make(chan cdpReply, 1)
+	v.mu.Lock()
+	v.last++
+	id := v.last
+	v.calls[id] = ch
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		delete(v.calls, id)
+		v.mu.Unlock()
+	}()
+	if params == nil {
+		params = struct{}{}
+	}
+	request := map[string]any{"id": id, "method": method, "params": params}
+	if session != "" {
+		request["sessionId"] = session
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	if err := v.p.send(message{kind: kindCDP, view: v.id, body: body}); err != nil {
+		return err
+	}
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return r.err
+		}
+		if result == nil {
+			return nil
+		}
+		return json.Unmarshal(r.result, result)
+	case <-v.done:
+		return ErrClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Eval runs JavaScript in the page, waits for the promise it may give, and
+// stores the JSON value in result unless that is nil.
+func (v *View) Eval(ctx context.Context, expression string, result any) error {
+	return v.evalSession(ctx, "", expression, result)
+}
+
+func (v *View) evalSession(ctx context.Context, session, expression string, result any) error {
+	var r struct {
+		Result struct {
+			Value json.RawMessage `json:"value"`
+		} `json:"result"`
+		Exception *struct {
+			Text      string `json:"text"`
+			Exception struct {
+				Description string `json:"description"`
+			} `json:"exception"`
+		} `json:"exceptionDetails"`
+	}
+	err := v.cdpSession(ctx, session, "Runtime.evaluate", map[string]any{
+		"expression": expression, "awaitPromise": true, "returnByValue": true,
+	}, &r)
+	if err != nil {
+		return err
+	}
+	if e := r.Exception; e != nil {
+		return fmt.Errorf("ggcef: eval: %s %s", e.Text, e.Exception.Description)
+	}
+	if result == nil || r.Result.Value == nil {
+		return nil
+	}
+	return json.Unmarshal(r.Result.Value, result)
+}
+
+// ---- from the helper, on the reading goroutine ----
+
+func (v *View) frame(f Frame) {
+	if v.h.Frame != nil {
+		v.h.Frame(f)
+	}
+	_ = v.post("frame_ack", map[string]any{"element": f.Element})
+}
+
+func (v *View) cdp(b []byte) {
+	var m struct {
+		ID     int64           `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  *CDPError       `json:"error"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		// Set on what comes from another target, which is not the view's.
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		return
+	}
+	if m.Method != "" {
+		if v.h.CDPEvent != nil && m.SessionID == "" {
+			v.h.CDPEvent(m.Method, m.Params)
+		}
+		return
+	}
+	v.mu.Lock()
+	ch := v.calls[m.ID]
+	delete(v.calls, m.ID)
+	v.mu.Unlock()
+	if ch != nil {
+		ch <- cdpReply{m.Result, m.Error}
+	}
+}
+
+func (v *View) event(name string, params json.RawMessage) {
+	switch name {
+	case "opened":
+		close(v.opened)
+	case "closed":
+		v.p.forget(v.id)
+		v.closed()
+	case "popup_hidden":
+		if v.h.PopupHidden != nil {
+			v.h.PopupHidden()
+		}
+	case "url":
+		var p struct{ URL string }
+		deliver(params, &p, func() { call(v.h.URL, p.URL) })
+	case "title":
+		var p struct{ Title string }
+		deliver(params, &p, func() { call(v.h.Title, p.Title) })
+	case "loading":
+		var p Loading
+		deliver(params, &p, func() { call(v.h.Loading, p) })
+	case "load_error":
+		var p LoadError
+		deliver(params, &p, func() { call(v.h.LoadError, p) })
+	case "console":
+		var p Console
+		deliver(params, &p, func() { call(v.h.Console, p) })
+	case "cursor":
+		var p struct{ Type CursorType }
+		deliver(params, &p, func() { call(v.h.Cursor, p.Type) })
+	case "popup":
+		var p Popup
+		deliver(params, &p, func() { call(v.h.Popup, p) })
+	}
+}
+
+func deliver(b json.RawMessage, p any, f func()) {
+	if json.Unmarshal(b, p) == nil {
+		f()
+	}
+}
+
+func call[T any](f func(T), v T) {
+	if f != nil {
+		f(v)
+	}
+}
+
+func (v *View) closed() {
+	close(v.done)
+	if v.h.Closed != nil {
+		v.h.Closed()
+	}
+}
