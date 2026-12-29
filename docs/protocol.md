@@ -1,4 +1,4 @@
-# Helper protocol, version 4
+# Helper protocol, version 5
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way

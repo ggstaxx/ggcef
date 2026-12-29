@@ -10,7 +10,7 @@ const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const c = api.c;
 
-pub const protocol_version = 4;
+pub const protocol_version = 5;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
