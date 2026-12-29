@@ -36,6 +36,9 @@ The tests have them made in software: on Windows by WARP, as in
 The Metal of a virtual Mac may lack what Chromium needs, which then ends after its
 GPU process has failed a few times. Start it with `--disable-gpu` in `Options.Args`.
 
+Chromium ends itself if a profile takes more than 10 seconds to be written as it is
+closed, as on a very slow disk or a very busy computer. `Process.Close` then returns an error.
+
 macOS asks the user itself before a page gets the camera, the microphone, the location
 or the screen. It may ask in the name of the application that started the helper, whose
 `Info.plist` then needs `NSCameraUsageDescription`, `NSMicrophoneUsageDescription` and

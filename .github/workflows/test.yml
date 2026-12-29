@@ -39,10 +39,18 @@ jobs:
             weston mesa-vulkan-drivers
           # Ubuntu denies Chromium's sandbox to programs without an AppArmor profile.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Each test closes a profile that it has just made, and Chromium ends itself if
+      # that takes 10 seconds. The disk of these Macs can, and so can their three cores
+      # with more than two tests at once, which take no longer that way.
+      - name: Have profiles in memory
+        if: runner.os == 'macOS'
+        run: |
+          diskutil erasevolume APFS profiles "$(hdiutil attach -nomount ram://4194304 | xargs)"
+          echo TMPDIR=/Volumes/profiles >> "$GITHUB_ENV"
       - run: zig build
       - run: zig build test
       - run: go vet ./...
-      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} go test -p 1 -count=1 -parallel 4 -timeout 5m ./...
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} go test -p 1 -count=1 -parallel ${{ runner.os == 'macOS' && 2 || 4 }} -timeout 5m ./...
         env:
           # See docs/platforms.md on virtual Macs.
           GGCEF_TEST_ARGS: ${{ matrix.os == 'macos-15-intel' && '--disable-gpu' || '' }}
