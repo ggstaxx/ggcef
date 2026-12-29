@@ -41,6 +41,17 @@ fn flag(argv: []const [*:0]const u8, comptime name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Has Linux write no core of a page that crashes, unless the user has asked for
+/// cores. Where a program such as systemd-coredump takes them, a limit of 0 does not
+/// keep them from it, but 1 does. A page has so much memory mapped that it would
+/// take minutes, in which Chromium does not get to know that it has ended.
+fn dumpNoCores() void {
+    var limit = std.posix.getrlimit(.CORE) catch return;
+    if (limit.cur != 0) return;
+    limit.cur = 1;
+    std.posix.setrlimit(.CORE, limit) catch {}; // the user allows not even that
+}
+
 /// Runs the browser process, once CEF is loaded, and returns its exit code.
 pub fn run(argv: []const [*:0]const u8, args: *const c.cef_main_args_t, sandbox: ?*anyopaque) !u8 {
     host = .init(std.heap.c_allocator, link.Link.open() catch |e| {
@@ -48,6 +59,7 @@ pub fn run(argv: []const [*:0]const u8, args: *const c.cef_main_args_t, sandbox:
         return e;
     });
     app.init();
+    if (@import("builtin").os.tag == .linux) dumpNoCores();
 
     var settings: c.cef_settings_t = std.mem.zeroes(c.cef_settings_t);
     settings.size = @sizeOf(c.cef_settings_t);

@@ -39,17 +39,47 @@ type View struct {
 		cursor  ggui.CursorShape
 		popupAt ggui.Rect
 	}
-	node *node // the widget mounted, if any
-	port ggui.Port
+	visible bool
+	prompts []*prompt
+	crash   chan struct{} // closed once the page is loaded anew; nil if it did not crash
+	node    *node         // the widget mounted, if any
+	port    ggui.Port
 }
 
 // New opens a view in the profile p. Its size and scale become those of the widget once that
 // is shown; until then it is hidden, as a page in a background tab is.
 //
 // o.Handler is the application's to use, but for Frame, which is not called:
-// the widget takes the frames. Without its Download, FileDialog or ContextMenu
-// the user is asked as AskDownload, AskFiles and ShowMenu do.
+// the widget takes the frames. What the user has to be asked is asked by View's
+// own AskDownload, AskFiles, ShowMenu, ShowJSDialog, AskPermission,
+// AskUnresponsive and ShowCrash where the Handler has nothing for it.
 func New(ctx context.Context, p *ggcef.Profile, o ggcef.ViewOptions) (*View, error) {
+	v := prepare(&o)
+	if _, err := p.NewView(ctx, o); err != nil {
+		v.closeWidget()
+		return nil, err
+	}
+	return v, v.SetHidden(true)
+}
+
+// Open is New for a popup, called in Handler.Popup. It does not wait. The page may
+// close itself: Handler.Closed is then the time for View.Close.
+func Open(p *ggcef.Popup, o ggcef.ViewOptions) (*View, error) {
+	if o.Width == 0 && o.Height == 0 {
+		o.Width, o.Height = p.Width, p.Height
+	}
+	v := prepare(&o)
+	view, err := p.Open(o)
+	if err != nil {
+		v.closeWidget()
+		return nil, err
+	}
+	v.View = view
+	return v, v.SetHidden(true)
+}
+
+// prepare makes the widget's part, and o what its view is to have.
+func prepare(o *ggcef.ViewOptions) *View {
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1280, 800
 	}
@@ -66,6 +96,12 @@ func New(ctx context.Context, p *ggcef.Profile, o ggcef.ViewOptions) (*View, err
 	// not stretched meanwhile.
 	v.page = ggui.NewTextureViewController(ggui.TextureViewConfig{Fit: ggui.FitNone, OnSlot: v.slot})
 	v.popup = ggui.NewTextureViewController(ggui.TextureViewConfig{Fit: ggui.FitNone})
+	o.Handler.Opened = func(view *ggcef.View) {
+		v.View = view
+		if v.app.Opened != nil {
+			v.app.Opened(view)
+		}
+	}
 	o.Handler.Frame = v.frame
 	o.Handler.PopupHidden = v.popupHidden
 	o.Handler.Cursor = v.cursorChanged
@@ -81,22 +117,31 @@ func New(ctx context.Context, p *ggcef.Profile, o ggcef.ViewOptions) (*View, err
 	if o.Handler.ContextMenu == nil {
 		o.Handler.ContextMenu = func(m *ggcef.ContextMenu) { v.ShowMenu(m, v.MenuItems(m)) }
 	}
-	o.Textures = takesTextures()
-	view, err := p.NewView(ctx, o)
-	if err != nil {
-		v.page.Close()
-		v.popup.Close()
-		return nil, err
+	if o.Handler.JSDialog == nil {
+		o.Handler.JSDialog = v.ShowJSDialog
 	}
-	v.View = view
-	return v, view.SetHidden(true)
+	if o.Handler.Permission == nil {
+		o.Handler.Permission = v.AskPermission
+	}
+	if o.Handler.Unresponsive == nil {
+		o.Handler.Unresponsive = v.AskUnresponsive
+	}
+	if o.Handler.Crashed == nil {
+		o.Handler.Crashed = v.ShowCrash
+	}
+	o.Textures = takesTextures()
+	return v
+}
+
+func (v *View) closeWidget() {
+	v.page.Close()
+	v.popup.Close()
 }
 
 // Close closes the page. The widget shows nothing from then on.
 func (v *View) Close() error {
 	err := v.View.Close()
-	v.page.Close()
-	v.popup.Close()
+	v.closeWidget()
 	return err
 }
 
@@ -116,6 +161,13 @@ func (v *View) slot(s ggui.TextureSlot) {
 		_ = v.Resize(int(math.Ceil(float64(s.Pixels.X)/s.Scale)), int(math.Ceil(float64(s.Pixels.Y)/s.Scale)), s.Scale)
 	}
 	_ = v.SetHidden(!s.Visible)
+	v.mu.Lock()
+	was := v.visible
+	v.visible = s.Visible
+	v.mu.Unlock()
+	if was != s.Visible {
+		v.changed() // the user is asked only by a page they see
+	}
 }
 
 // ---- from the page, on the goroutine that reads from the helper ----
@@ -185,6 +237,9 @@ func (v *View) loadingChanged(l ggcef.Loading) {
 	v.mu.Lock()
 	v.loading = l
 	v.mu.Unlock()
+	if l.Loading {
+		v.crashOver(nil)
+	}
 	if v.app.Loading != nil {
 		v.app.Loading(l)
 	}
@@ -245,6 +300,7 @@ func (v *View) changed() {
 		v.mu.Unlock()
 		u.Set(v.cursor, now.cursor)
 		u.Set(v.popupAt, now.popupAt)
+		n.showPrompt(u)
 	})
 }
 

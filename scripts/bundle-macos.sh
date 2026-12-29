@@ -22,6 +22,9 @@ plist() { # <path> <executable> <bundle id>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>LSUIElement</key><true/>
 <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+<key>NSCameraUsageDescription</key><string>A web page wants to use the camera.</string>
+<key>NSMicrophoneUsageDescription</key><string>A web page wants to use the microphone.</string>
+<key>NSLocationUsageDescription</key><string>A web page wants to know where you are.</string>
 </dict></plist>
 P
 }

@@ -34,8 +34,21 @@ widget.Expanded(page.Widget())
 ```
 
 Files are asked for, and downloads saved, with the system's dialogs, and a right
-click opens a menu. The `Download`, `FileDialog` and `ContextMenu` of
+click opens a menu. Dialogs of scripts, permissions, and what to do about a page that
+hangs or has crashed are asked over the page, once it is seen. The functions of
 `ViewOptions.Handler` replace each of these.
+
+What a page opens in a tab or window of its own is given to `Handler.Popup`, which
+takes it as another view that the page can go on to talk with, or has it closed:
+
+```go
+Popup: func(p *ggcef.Popup) {
+	page, err := webview.Open(p, ggcef.ViewOptions{Handler: handler}) // before this returns
+},
+Closed: func() { /* by window.close, for one */ },
+```
+
+Scripts open none without the user having done something; `PopupBlocked` tells of those.
 
 Cookies, storage, logins and the way to the network belong to a profile. There is
 `p.Default`, and as many others as are opened, on disk or in memory:
@@ -52,6 +65,10 @@ All of a profile goes through its proxy, also localhost, and WebRTC has no way
 around it. `Navigation`, `CertificateError` and `External` of `ViewOptions.Handler`
 decide where a page may go, which bad certificates to go on with, and what becomes
 of a link such as `mailto:`.
+
+A page that crashes takes nothing else along, and `Reload` brings it back. If the
+helper itself ends, `Process.Done` is closed and so are all views: `Start` another in the
+same `DataDir`.
 
 `go run ./examples/browser https://example.com` is a small browser made of it.
 
@@ -80,7 +97,7 @@ itself where ggfx can draw them; see [the platforms](docs/platforms.md#frames-on
 
 ### Not there yet
 
-- JavaScript dialogs (`alert`, `confirm`, `prompt`) and permission prompts.
+- A page that asks for the screen gets all of it: there is no choice of a window.
 - A folder given to a page has its structure for scripts, but not in a form that
   the page has Chromium submit.
 - Moving the focus out of a page with Tab.

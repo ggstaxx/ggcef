@@ -16,6 +16,7 @@ const names = .{
     "cef_quit_message_loop",
     "cef_post_task",
     "cef_post_delayed_task",
+    "cef_task_manager_get",
     "cef_currently_on",
     "cef_browser_host_create_browser",
     "cef_request_context_get_global_context",

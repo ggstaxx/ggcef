@@ -36,6 +36,12 @@ The tests have them made in software: on Windows by WARP, as in
 The Metal of a virtual Mac may lack what Chromium needs, which then ends after its
 GPU process has failed a few times. Start it with `--disable-gpu` in `Options.Args`.
 
+macOS asks the user itself before a page gets the camera, the microphone, the location
+or the screen. It may ask in the name of the application that started the helper, whose
+`Info.plist` then needs `NSCameraUsageDescription`, `NSMicrophoneUsageDescription` and
+`NSLocationUsageDescription` as the helper's has, and its signature the entitlements for
+them if it has the hardened runtime.
+
 ## Linux
 
 CEF needs the libraries of a desktop: NSS, ATK, CUPS, GBM, ALSA, Pango and those of
@@ -55,6 +61,10 @@ the installer of an application has to add:
 
 `Options.NoSandbox` does without. A page that breaks Chromium's renderer then has
 all that the user has.
+
+The helper has no cores written of a page that crashes, for that can take minutes in
+which nobody is told of the crash. With a limit above 0, as by `ulimit -c unlimited`,
+it leaves that as it is.
 
 `fetch-cef.sh` strips `libcef.so`, which is 2.5 GB with its symbols. For another
 platform's it needs `llvm-strip`, or one named in `STRIP`.

@@ -26,6 +26,9 @@ type node struct {
 	menuItems []ggui.MenuItem // what the menu is opened with
 	inMenu    bool            // the menu has the focus in place of the page, which is not told
 
+	prompt  *prompt // what the window shows over the page
+	overlay ggui.OverlayHandle
+
 	at      ggui.Point // the pointer, in the view
 	inside  bool
 	buttons ggcef.Modifiers // held
@@ -70,6 +73,7 @@ func newNode(m *ggui.Mount, v *View) *node {
 			v.node = nil
 		}
 		v.mu.Unlock()
+		n.hidePrompt()
 		n.blur()
 	})
 	return n

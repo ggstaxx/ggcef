@@ -5,6 +5,7 @@ const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
 const thread = @import("thread.zig");
+const permissions = @import("permissions.zig");
 const Host = @import("host.zig").Host;
 const c = api.c;
 
@@ -16,6 +17,8 @@ pub const Proxy = struct {
     username: []const u8 = "",
     password: []const u8 = "",
 };
+
+pub const PermissionState = enum { ask, allow, deny };
 
 pub const Profile = struct {
     handler: c.cef_request_context_handler_t = undefined,
@@ -45,6 +48,7 @@ pub const Profile = struct {
         const p = try init(h, 0);
         p.context = api.call("cef_request_context_get_global_context", .{});
         p.forgetExceptions(p.context);
+        try reportPopups(p.context);
         return p;
     }
 
@@ -103,6 +107,7 @@ pub const Profile = struct {
             api.call("cef_string_userfree_utf16_free", .{path});
         }
         p.forgetExceptions(context);
+        try reportPopups(context);
         // Also without one, for a profile on disk has kept its last.
         try route(context, if (p.first_proxy) |proxy| proxy.server else null);
     }
@@ -118,6 +123,18 @@ pub const Profile = struct {
         try route(p.context, if (proxy) |x| x.server else null);
         p.context.*.clear_http_auth_credentials.?(p.context, done());
         p.context.*.close_all_connections.?(p.context, done());
+    }
+
+    /// Changes what Chromium remembers to have been answered to a site.
+    pub fn setPermission(p: *Profile, origin: []const u8, kind: []const u8, state: PermissionState) !void {
+        const setting = permissions.setting(kind) orelse return error.NotRemembered;
+        var url = str.from(origin);
+        defer str.clear(&url);
+        p.context.*.set_content_setting.?(p.context, &url, &url, setting, switch (state) {
+            .ask => c.CEF_CONTENT_SETTING_VALUE_DEFAULT,
+            .allow => c.CEF_CONTENT_SETTING_VALUE_ALLOW,
+            .deny => c.CEF_CONTENT_SETTING_VALUE_BLOCK,
+        });
     }
 
     fn setLogin(p: *Profile, proxy: ?Proxy) !void {
@@ -175,6 +192,14 @@ fn done() [*c]c.cef_completion_callback_t {
         nothing.callback.on_complete = Done.onComplete;
     }
     return ref.retain(&nothing.callback);
+}
+
+/// Turns off Chromium's own popup blocker, which tells nobody. popups.zig opens
+/// none that the user did not ask for either.
+fn reportPopups(context: Context) !void {
+    const allow = api.call("cef_value_create", .{});
+    _ = allow.*.set_int.?(allow, c.CEF_CONTENT_SETTING_VALUE_ALLOW);
+    try setPreference(context, "profile.default_content_setting_values.popups", allow);
 }
 
 /// Has everything go through the proxy, or as the system has it without one.

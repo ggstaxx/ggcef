@@ -28,7 +28,7 @@ func newProfile(ctx context.Context, t *testing.T, p *Process, o ProfileOptions)
 	return pr
 }
 
-func newView(ctx context.Context, t *testing.T, pr *Profile, url string, h Handler) *View {
+func openView(ctx context.Context, t *testing.T, pr *Profile, url string, h Handler) *View {
 	t.Helper()
 	v, err := pr.NewView(ctx, ViewOptions{URL: url, Width: 200, Height: 100, Handler: h})
 	if err != nil {
@@ -45,7 +45,7 @@ document.cookie = "n=" + (+(document.cookie.split("=")[1] || 0) + 1) + "; max-ag
 </script>`)
 	visits := func(pr *Profile, want string) {
 		t.Helper()
-		v := newView(ctx, t, pr, url, Handler{})
+		v := openView(ctx, t, pr, url, Handler{})
 		var got string
 		eventually(ctx, t, v, `document.readyState === "complete" && localStorage.n ? localStorage.n + " " + document.cookie : null`, &got)
 		if want += " n=" + want; got != want {
@@ -173,7 +173,7 @@ func TestAProxyGetsEverything(t *testing.T) {
 	load := func(pr *Profile, url, want string) {
 		t.Helper()
 		titles := make(chan string, 100)
-		newView(ctx, t, pr, url, Handler{Title: func(s string) { titles <- s }, LoadError: func(e LoadError) { t.Log(e.Text, e.URL) }, Console: func(c Console) { t.Log(c.Message) }})
+		openView(ctx, t, pr, url, Handler{Title: func(s string) { titles <- s }, LoadError: func(e LoadError) { t.Log(e.Text, e.URL) }, Console: func(c Console) { t.Log(c.Message) }})
 		got := receive(ctx, t, "page of "+want, titles, func(s string) bool { return s != "loading" && !strings.Contains(url, s) })
 		if got != want+"0" {
 			t.Errorf("%s: %q, not the page of %s without WebRTC", url, got, want)
@@ -201,7 +201,7 @@ func TestAProxyGetsEverything(t *testing.T) {
 	}
 
 	// What finds nothing above does find what goes around a proxy.
-	v := newView(ctx, t, p.Default, "", Handler{})
+	v := openView(ctx, t, p.Default, "", Handler{})
 	if err := v.Eval(ctx, fmt.Sprintf(`(async () => {
 		await fetch(%q, {mode: "no-cors"}).catch(() => {})
 		globalThis.rtc = new RTCPeerConnection({iceServers: [{urls: "stun:%s"}]})
@@ -218,7 +218,7 @@ func TestAProxyGetsEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	pr = newProfile(ctx, t, p, ProfileOptions{Name: "one"})
-	newView(ctx, t, pr, local.URL+"/again", Handler{})
+	openView(ctx, t, pr, local.URL+"/again", Handler{})
 	receive(ctx, t, "request without a proxy", direct, func(s string) bool { return s == "http /again" })
 }
 
@@ -227,7 +227,7 @@ func TestAProxyThatRefusesTheLoginIsLeftAlone(t *testing.T) {
 	x := newWebProxy(t, "me", "right", nil)
 	pr := newProfile(ctx, t, p, ProfileOptions{Proxy: &Proxy{x.URL, "me", "wrong"}})
 	loading := make(chan Loading, 100)
-	newView(ctx, t, pr, "http://example.test/", Handler{Loading: func(l Loading) { loading <- l }})
+	openView(ctx, t, pr, "http://example.test/", Handler{Loading: func(l Loading) { loading <- l }})
 	receive(ctx, t, "start", loading, func(l Loading) bool { return l.Loading })
 	receive(ctx, t, "end", loading, func(l Loading) bool { return !l.Loading })
 	x.mu.Lock()
@@ -300,7 +300,7 @@ func TestNavigationsAreAskedFor(t *testing.T) {
 		LoadError: func(e LoadError) { failed <- e },
 		Title:     func(s string) { titles <- s },
 	}
-	v := newView(ctx, t, p.Default, s.URL+"/first", h)
+	v := openView(ctx, t, p.Default, s.URL+"/first", h)
 	question := func(path string, main bool) *Navigation {
 		t.Helper()
 		return receive(ctx, t, "question for "+path, asked, func(n *Navigation) bool {
@@ -359,7 +359,7 @@ func TestBadCertificates(t *testing.T) {
 	t.Cleanup(s.Close)
 	open := func(pr *Profile, ask func(*CertificateError)) (<-chan string, <-chan LoadError) {
 		titles, failed := make(chan string, 10), make(chan LoadError, 10)
-		newView(ctx, t, pr, s.URL, Handler{
+		openView(ctx, t, pr, s.URL, Handler{
 			CertificateError: ask, Title: func(s string) { titles <- s }, LoadError: func(e LoadError) { failed <- e },
 		})
 		return titles, failed
@@ -405,7 +405,7 @@ func TestExtensionsInProfiles(t *testing.T) {
 	const probed = `document.documentElement.dataset.probe ? JSON.parse(document.documentElement.dataset.probe) : null`
 	open := func(pr *Profile, title string) (*View, probe) {
 		t.Helper()
-		v := newView(ctx, t, pr, serve(t, "<title>"+title+"</title>"), Handler{})
+		v := openView(ctx, t, pr, serve(t, "<title>"+title+"</title>"), Handler{})
 		var got probe
 		eventually(ctx, t, v, probed, &got)
 		return v, got
@@ -440,7 +440,7 @@ func TestExtensionsInProfiles(t *testing.T) {
 	}
 
 	// It is not in a profile in memory, as in a private window of Chrome's.
-	private := newView(ctx, t, newProfile(ctx, t, p, ProfileOptions{}), serve(t, `<title>private</title>`), Handler{})
+	private := openView(ctx, t, newProfile(ctx, t, p, ProfileOptions{}), serve(t, `<title>private</title>`), Handler{})
 	var ok bool
 	eventually(ctx, t, private, `document.title === "private" && document.readyState === "complete" || null`, &ok)
 	time.Sleep(300 * time.Millisecond)

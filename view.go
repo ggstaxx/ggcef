@@ -3,6 +3,7 @@ package ggcef
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -24,6 +25,8 @@ type ViewOptions struct {
 // the goroutine that reads from the helper, so they must not wait for the
 // helper: no CDP or NewView in them. Any may be nil.
 type Handler struct {
+	// Opened is the first call.
+	Opened func(*View)
 	// Frame gets each painted frame and must have it released once it is no
 	// longer shown. The view goes on with up to two unreleased ones; with
 	// three it waits, and then gives its latest picture.
@@ -39,8 +42,23 @@ type Handler struct {
 	TextInput func(active bool)
 	// Composition is told where the text of SetComposition is shown.
 	Composition func(Rect)
-	// Popup is told of a window the page wanted to open. None was opened.
-	Popup func(Popup)
+	// Popup is asked what becomes of a tab or window the page or its user
+	// opens: see Popup.Open. Without it there are none.
+	Popup func(*Popup)
+	// PopupBlocked is told of one that a script wanted to open by itself. It
+	// was not, as in any browser.
+	PopupBlocked func(url string)
+	// JSDialog is asked for one by a script, and by a page that is about to be
+	// left. Without it there is none, and pages are left.
+	JSDialog func(*JSDialog)
+	// Permission is asked what a site may do. Without it, nothing.
+	Permission func(*Permission)
+	// Unresponsive is asked what to do about a page that has not taken the
+	// user's input for 15 seconds. Without it, to wait.
+	Unresponsive func(*Unresponsive)
+	// Crashed is told that the page's process has ended. The view shows its last
+	// picture until Reload or LoadURL.
+	Crashed func(Crash)
 	// Navigation is asked before a page is loaded, in a frame too, and for each
 	// address it is redirected to. Without it all are. It is not asked of
 	// about:blank, of what the back button still has, and of a page that a
@@ -103,12 +121,6 @@ type ExternalLink struct {
 	UserGesture bool   `json:"user_gesture"`
 }
 
-type Popup struct {
-	URL         string `json:"url"`
-	Disposition int    `json:"disposition"`
-	UserGesture bool   `json:"user_gesture"`
-}
-
 // CursorType is CEF's cef_cursor_type_t, of which these are the common ones.
 type CursorType int
 
@@ -151,31 +163,21 @@ type View struct {
 	mu    sync.Mutex
 	calls map[int64]chan cdpReply
 	last  int64
-	tabID int // 0 until asked for
+	tabID int                  // 0 until asked for
+	asked map[uint32]*Question // those open that Question.Done tells of
 }
 
-// NewView opens a view in the profile and waits until it can be driven.
-func (pr *Profile) NewView(ctx context.Context, o ViewOptions) (*View, error) {
-	p := pr.p
-	v := &View{
-		p: p, profile: pr, h: o.Handler,
+func newView(pr *Profile, h Handler) *View {
+	return &View{
+		p: pr.p, profile: pr, h: h,
 		opened: make(chan struct{}), done: make(chan struct{}),
-		calls: map[int64]chan cdpReply{},
+		calls: map[int64]chan cdpReply{}, asked: map[uint32]*Question{},
 	}
-	p.mu.Lock()
-	if p.ended {
-		p.mu.Unlock()
-		return nil, ErrClosed
-	}
-	p.lastID++
-	v.id = p.lastID
-	p.views[v.id] = v
-	p.mu.Unlock()
+}
 
-	params := map[string]any{"width": o.Width, "height": o.Height, "profile": pr.id}
-	if o.URL != "" {
-		params["url"] = o.URL
-	}
+// params are o's as the helper takes them, but for the URL.
+func (o ViewOptions) params() map[string]any {
+	params := map[string]any{"width": o.Width, "height": o.Height}
 	if o.Scale != 0 {
 		params["scale"] = o.Scale
 	}
@@ -187,6 +189,31 @@ func (pr *Profile) NewView(ctx context.Context, o ViewOptions) (*View, error) {
 	}
 	if o.Handler.Navigation != nil {
 		params["navigations"] = true
+	}
+	if o.Handler.Popup != nil {
+		params["popups"] = true
+	}
+	return params
+}
+
+// NewView opens a view in the profile and waits until it can be driven.
+func (pr *Profile) NewView(ctx context.Context, o ViewOptions) (*View, error) {
+	p := pr.p
+	v := newView(pr, o.Handler)
+	p.mu.Lock()
+	if p.ended {
+		p.mu.Unlock()
+		return nil, ErrClosed
+	}
+	p.lastID++
+	v.id = p.lastID
+	p.views[v.id] = v
+	p.mu.Unlock()
+
+	params := o.params()
+	params["profile"] = pr.id
+	if o.URL != "" {
+		params["url"] = o.URL
 	}
 	if err := p.call(ctx, v.id, "create", params); err != nil {
 		// A create that was only given up on may still succeed.
@@ -220,7 +247,19 @@ func (v *View) post(method string, params any) error {
 	}
 }
 
-func (v *View) Close() error             { return v.post("close", nil) }
+// Close closes the view, whatever the page says. One that is closed already, as by
+// its page, stays so.
+func (v *View) Close() error {
+	if err := v.post("close", nil); !errors.Is(err, ErrClosed) {
+		return err
+	}
+	return nil
+}
+
+// RequestClose closes the view unless the page has something to lose: then its
+// JSDialog of BeforeUnload is next, and the view stays if that is dismissed.
+func (v *View) RequestClose() error { return v.post("request_close", nil) }
+
 func (v *View) LoadURL(url string) error { return v.post("load_url", map[string]any{"url": url}) }
 func (v *View) Back() error              { return v.post("back", nil) }
 func (v *View) Forward() error           { return v.post("forward", nil) }
@@ -388,7 +427,7 @@ func (e *CDPError) Error() string { return fmt.Sprintf("ggcef: cdp: %s (%d)", e.
 
 type cdpReply struct {
 	result json.RawMessage
-	err    *CDPError
+	err    error
 }
 
 // CDP runs a method of the Chrome DevTools Protocol on the view and stores its
@@ -515,13 +554,30 @@ func (v *View) cdp(b []byte) {
 	delete(v.calls, m.ID)
 	v.mu.Unlock()
 	if ch != nil {
-		ch <- cdpReply{m.Result, m.Error}
+		r := cdpReply{result: m.Result}
+		if m.Error != nil {
+			r.err = m.Error
+		}
+		ch <- r
 	}
+}
+
+// crashed ends what waits for the page: DevTools answers nothing of it any more.
+func (v *View) crashed(c Crash) {
+	v.mu.Lock()
+	calls := v.calls
+	v.calls = map[int64]chan cdpReply{}
+	v.mu.Unlock()
+	for _, ch := range calls {
+		ch <- cdpReply{err: ErrCrashed}
+	}
+	call(v.h.Crashed, c)
 }
 
 func (v *View) event(name string, params json.RawMessage) {
 	switch name {
 	case "opened":
+		call(v.h.Opened, v)
 		close(v.opened)
 	case "closed":
 		v.p.forget(v.id)
@@ -555,8 +611,22 @@ func (v *View) event(name string, params json.RawMessage) {
 		var p Rect
 		deliver(params, &p, func() { call(v.h.Composition, p) })
 	case "popup":
-		var p Popup
-		deliver(params, &p, func() { call(v.h.Popup, p) })
+		v.askPopup(params)
+	case "popup_blocked":
+		var p struct{ URL string }
+		deliver(params, &p, func() { call(v.h.PopupBlocked, p.URL) })
+	case "js_dialog":
+		v.askJSDialog(params)
+	case "permission":
+		v.askPermission(params)
+	case "unresponsive":
+		v.askUnresponsive(params)
+	case "withdrawn":
+		var p struct{ ID uint32 }
+		deliver(params, &p, func() { v.withdraw(p.ID) })
+	case "crashed":
+		var p Crash
+		deliver(params, &p, func() { v.crashed(p) })
 	case "navigation":
 		v.askNavigation(params)
 	case "external":
@@ -590,6 +660,7 @@ func call[T any](f func(T), v T) {
 
 func (v *View) closed() {
 	close(v.done)
+	v.withdrawAll()
 	if v.h.Closed != nil {
 		v.h.Closed()
 	}

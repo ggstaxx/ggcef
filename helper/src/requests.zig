@@ -117,7 +117,7 @@ const own_schemes = [_][]const u8{
     "javascript", "chrome", "devtools", "chrome-extension", "chrome-error", "chrome-untrusted", "view-source",
 };
 
-fn isExternal(url: []const u8) bool {
+pub fn isExternal(url: []const u8) bool {
     const scheme = url[0 .. std.mem.indexOfScalar(u8, url, ':') orelse return false];
     for (own_schemes) |own| if (std.ascii.eqlIgnoreCase(scheme, own)) return false;
     return true;

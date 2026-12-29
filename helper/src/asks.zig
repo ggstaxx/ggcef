@@ -28,6 +28,12 @@ pub const Asks = struct {
     downloads: std.AutoHashMapUnmanaged(u32, Download) = .empty,
     decisions: std.AutoHashMapUnmanaged(u32, [*c]c.cef_callback_t) = .empty,
 
+    /// An id for a question.
+    pub fn next(a: *Asks) u32 {
+        a.last += 1;
+        return a.last;
+    }
+
     /// Answers every question with no, and ends the downloads.
     pub fn close(a: *Asks, gpa: std.mem.Allocator) void {
         var dialogs = a.dialogs.valueIterator();
@@ -78,16 +84,16 @@ pub const Asks = struct {
     /// Takes a question that is answered with yes or no, and returns its id. One
     /// that can not be asked any more is answered with no.
     pub fn decide(a: *Asks, v: *View, callback: [*c]c.cef_callback_t) ?u32 {
-        a.last += 1;
+        const id = a.next();
         if (v.browser == null or v.closing) {
             finishDecision(callback, false);
             return null;
         }
-        a.decisions.put(v.host.gpa, a.last, callback) catch {
+        a.decisions.put(v.host.gpa, id, callback) catch {
             finishDecision(callback, false);
             return null;
         };
-        return a.last;
+        return id;
     }
 
     fn finishDecision(callback: [*c]c.cef_callback_t, yes: bool) void {
@@ -237,8 +243,7 @@ fn onFileDialog(
 ) callconv(.c) c_int {
     ref.release(b);
     const v = ref.parent(View, "dialog", self);
-    v.asks.last += 1;
-    const id = v.asks.last;
+    const id = v.asks.next();
     v.asks.dialogs.put(v.host.gpa, id, callback) catch {
         Asks.finishDialog(callback, null);
         return 1;
@@ -277,8 +282,7 @@ fn runContextMenu(
     defer ref.release(params);
     const v = ref.parent(View, "menu", self);
     v.asks.finishMenu(null);
-    v.asks.last += 1;
-    v.asks.menu_id = v.asks.last;
+    v.asks.menu_id = v.asks.next();
     v.asks.menu = callback;
     var arena: std.heap.ArenaAllocator = .init(v.host.gpa);
     defer arena.deinit();

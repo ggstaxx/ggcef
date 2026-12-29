@@ -12,6 +12,56 @@ import (
 	"time"
 )
 
+// Question is something that waits for an answer, of which only the first counts.
+type Question struct {
+	id   uint32
+	view *View
+	done chan struct{}
+}
+
+// Done is closed once there is nothing to answer any more: it was answered, or
+// the page that asked is gone.
+func (q *Question) Done() <-chan struct{} { return q.done }
+
+func (v *View) question(id uint32) *Question {
+	q := &Question{id: id, view: v, done: make(chan struct{})}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.asked[id] = q
+	return q
+}
+
+// withdraw reports whether the question was open.
+func (v *View) withdraw(id uint32) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	q := v.asked[id]
+	if q == nil {
+		return false
+	}
+	delete(v.asked, id)
+	close(q.done)
+	return true
+}
+
+func (v *View) withdrawAll() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, q := range v.asked {
+		close(q.done)
+	}
+	clear(v.asked)
+}
+
+// answer posts params with the question's id, unless it is too late.
+func (q *Question) answer(method string, params map[string]any) error {
+	if !q.view.withdraw(q.id) {
+		return nil
+	}
+	params["id"] = q.id
+	return q.view.post(method, params)
+}
+
 // Download is a file a page or its user wants to save. It waits, and nothing is
 // kept of it, until Save.
 type Download struct {
@@ -321,23 +371,11 @@ func (v *View) askContextMenu(params json.RawMessage) {
 	})
 }
 
-// Decision is a question with two answers, of which only the first counts. What
-// it is about waits for that.
-type Decision struct {
-	id       uint32
-	view     *View
-	answered atomic.Bool
-}
+// Decision is a question with two answers.
+type Decision struct{ *Question }
 
-func (d *Decision) Allow() error { return d.answer(true) }
-func (d *Decision) Deny() error  { return d.answer(false) }
-
-func (d *Decision) answer(yes bool) error {
-	if d.answered.Swap(true) {
-		return nil
-	}
-	return d.view.post("answer", map[string]any{"id": d.id, "yes": yes})
-}
+func (d Decision) Allow() error { return d.answer("answer", map[string]any{"yes": true}) }
+func (d Decision) Deny() error  { return d.answer("answer", map[string]any{"yes": false}) }
 
 // Navigation is a page that is about to be loaded.
 type Navigation struct {
@@ -353,7 +391,12 @@ func (v *View) askNavigation(params json.RawMessage) {
 		MainFrame bool   `json:"main_frame"`
 	}
 	deliver(params, &p, func() {
-		call(v.h.Navigation, &Navigation{URL: p.URL, MainFrame: p.MainFrame, Decision: Decision{id: p.ID, view: v}})
+		n := &Navigation{URL: p.URL, MainFrame: p.MainFrame, Decision: Decision{v.question(p.ID)}}
+		if v.h.Navigation == nil { // a popup's first is asked for all the same
+			_ = n.Allow()
+			return
+		}
+		v.h.Navigation(n)
 	})
 }
 
@@ -394,7 +437,7 @@ func (v *View) askCertificate(params json.RawMessage) {
 		Certificate []byte `json:"certificate"`
 	}
 	deliver(params, &p, func() {
-		e := &CertificateError{URL: p.URL, Code: p.Code, Certificate: p.Certificate, Decision: Decision{id: p.ID, view: v}}
+		e := &CertificateError{URL: p.URL, Code: p.Code, Certificate: p.Certificate, Decision: Decision{v.question(p.ID)}}
 		if v.h.CertificateError == nil {
 			_ = e.Deny()
 			return

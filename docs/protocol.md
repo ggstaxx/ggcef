@@ -1,4 +1,4 @@
-# Helper protocol, version 7
+# Helper protocol, version 8
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way
@@ -19,7 +19,8 @@ Each message is a 12-byte header and a body. Integers are little-endian.
 | 5–7 | zero |
 | 8–11 | view id; 0 for the process |
 
-The host picks view ids and does not reuse them.
+The host picks view ids below 2^31 and does not reuse them. Those from there on are
+of views that the helper makes, for popups.
 
 **Control** bodies are JSON. The host sends `{"id", "method", "params"}` and gets
 `{"id"}` or `{"id", "error"}`; without an id it gets nothing, or a
@@ -34,8 +35,30 @@ be made in it, by giving `create` the id. Profile 0 is always there. `set_proxy`
 gives one a `proxy`, `{"server", "username", "password"}`, or with null the system's.
 `close_profile` lets go of one; its views keep it until they are closed.
 
-`navigation`, if `create` has `"navigations": true`, and `certificate_error` are
-questions: what they are about waits until `answer` with their `id` and `yes`.
+`popup` tells of a page's new tab or window, on the id of the page that opened it, if
+`create` has `"popups": true`. It has the `view`, which the helper has made, its
+`url`, `disposition`, `width` and `height`. The host takes it with `adopt`, which has
+the parameters of `create`, or sends it `close`. The page in it is loaded meanwhile,
+but for what its `navigation` waits for, which is asked until `adopt` says otherwise.
+`popup_blocked` has the `url` of one that was not opened, as the user did nothing for
+it. `open_link` has the helper open a `url` as a tab of the view.
+
+Questions have an `id`, and what they are about waits for the answer:
+
+| event | asks | answered with |
+|---|---|---|
+| `navigation`, if `create` has `"navigations": true` | whether to go to a page | `answer` `{"id", "yes"}` |
+| `certificate_error` | whether to go on | `answer` `{"id", "yes"}` |
+| `js_dialog` | what a script does, or whether to leave a page: `kind` is `alert`, `confirm`, `prompt` or `before_unload` | `answer_js_dialog` `{"id", "yes", "text"}` |
+| `permission` | whether `origin` may use the `kinds` | `answer_permission` `{"id", "result"}`, `allow`, `deny` or `dismiss` |
+| `unresponsive` | whether to wait for a page that takes no input | `answer_unresponsive` `{"id", "end"}` |
+
+`withdrawn` takes the question `id` back: the page has gone, or takes input again.
+`request_close` is a `close` that the page may have the user asked about.
+`set_permission` of a profile sets what `origin` may do without being asked again.
+
+`crashed` says that the process of the page has ended. The view stays, and `reload` or
+`load_url` starts another. DevTools answers nothing that it was asked before.
 
 **Frame** bodies, from the helper only, are 40 bytes:
 

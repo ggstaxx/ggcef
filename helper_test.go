@@ -25,6 +25,21 @@ func startHelper(t *testing.T, o Options) (context.Context, *Process) {
 
 func start(t *testing.T, o Options) (context.Context, *Process) {
 	t.Helper()
+	ctx, p := launch(t, o)
+	t.Cleanup(func() {
+		// Chromium writes its profile, for which a slow disk takes a while.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := p.Close(ctx); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return ctx, p
+}
+
+// launch is start for a helper that the test ends itself.
+func launch(t *testing.T, o Options) (context.Context, *Process) {
+	t.Helper()
 	o.App = os.Getenv("GGCEF_APP")
 	if o.App == "" {
 		o.App = filepath.Join("zig-out", AppName())
@@ -48,14 +63,6 @@ func start(t *testing.T, o Options) (context.Context, *Process) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		// Chromium writes its profile, for which a slow disk takes a while.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := p.Close(ctx); err != nil {
-			t.Errorf("Close: %v", err)
-		}
-	})
 	return ctx, p
 }
 
@@ -111,11 +118,10 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 text <input id=i style="position:absolute;left:10px;top:10px;width:200px;height:30px">
 <script>i.addEventListener("compositionend", e => window.ended = e.data)</script>`)
 
-	frames, titles, popups := make(chan *Frame, 1000), make(chan string, 100), make(chan Popup, 10)
+	frames, titles := make(chan *Frame, 1000), make(chan string, 100)
 	v, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Scale: 2, Handler: Handler{
 		Frame: func(f *Frame) { frames <- f },
 		Title: func(s string) { titles <- s },
-		Popup: func(p Popup) { popups <- p },
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -160,10 +166,6 @@ text <input id=i style="position:absolute;left:10px;top:10px;width:200px;height:
 	var typed string
 	eventually(ctx, t, v, `i.value === "ab한글" && window.ended === "한" ? i.value : null`, &typed)
 
-	if err := v.Eval(ctx, `void window.open("about:blank#new")`, nil); err != nil {
-		t.Fatal(err)
-	}
-	receive(ctx, t, "popup", popups, func(p Popup) bool { return p.URL == "about:blank#new" })
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}

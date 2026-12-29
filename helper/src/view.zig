@@ -4,12 +4,16 @@ const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
 const asks = @import("asks.zig");
+const popups = @import("popups.zig");
+const prompts = @import("prompts.zig");
 const requests = @import("requests.zig");
 const surface = @import("surface.zig");
 const Surface = surface.Surface;
 const Wheel = @import("wheel.zig").Wheel;
 const link = @import("link.zig");
+const Watch = @import("watch.zig").Watch;
 const Host = @import("host.zig").Host;
+const Incoming = @import("socket.zig").Socket.Incoming;
 const Profile = @import("profile.zig").Profile;
 const c = api.c;
 
@@ -104,6 +108,8 @@ pub const View = struct {
     download: c.cef_download_handler_t = undefined,
     request: c.cef_request_handler_t = undefined,
     resource: c.cef_resource_request_handler_t = undefined,
+    js: c.cef_jsdialog_handler_t = undefined,
+    permission: c.cef_permission_handler_t = undefined,
     observer: c.cef_dev_tools_message_observer_t = undefined,
     refs: ref.Count = .{},
 
@@ -112,11 +118,19 @@ pub const View = struct {
     profile: *Profile,
     url: []const u8,
     size: Size,
-    fps: c_int,
+    fps: u8,
     /// Whether the host draws pictures with the GPU, and does not read them.
     textures: bool,
     /// Whether the host is asked before a page is loaded.
     navigations: bool,
+    /// Whether the host takes what is opened in a tab or window of its own.
+    popups: bool,
+    /// Of a popup that Chromium makes.
+    opener: ?popups.Opener = null,
+    /// Whether the host's reference is still there, and the view in `Host.views`.
+    held: bool = true,
+    /// What the host has said to a view that is not open yet.
+    early: std.ArrayList(Incoming) = .empty,
     /// How often the proxy has asked who is there since the page began to load.
     logins: std.atomic.Value(u32) = .init(0),
     browser: Browser = null,
@@ -127,21 +141,33 @@ pub const View = struct {
     elements: [2]Element = .{ .{}, .{} },
     last_surface: u32 = 0,
     asks: asks.Asks = .{},
+    prompts: prompts.Prompts = .{},
+    watch: Watch = .{},
     wheel: Wheel = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
-    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false, navigations: bool = false, profile: u32 = 0 };
+    pub const max_side = 16384;
+    pub const Create = struct {
+        url: []const u8 = "about:blank",
+        width: u31,
+        height: u31,
+        scale: f32 = 1,
+        fps: u8 = 60,
+        textures: bool = false,
+        navigations: bool = false,
+        popups: bool = false,
+        profile: u32 = 0,
+    };
 
-    pub fn create(h: *Host, id: u32, p: Create) !*View {
-        const profile = h.profiles.get(p.profile) orelse return error.NoSuchProfile;
+    pub fn init(h: *Host, id: u32, profile: *Profile, p: Create) !*View {
         const size: Size = .{ .width = p.width, .height = p.height, .scale = p.scale };
         try checkSize(size);
         const url = try h.gpa.dupe(u8, p.url);
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
-        v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations };
+        v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations, .popups = p.popups };
         _ = ref.retain(&profile.handler);
-        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "observer" }) |f| ref.init(View, f, v);
+        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "js", "permission", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
         v.client.get_display_handler = getter("display", c.cef_display_handler_t);
@@ -150,11 +176,14 @@ pub const View = struct {
         v.client.get_dialog_handler = getter("dialog", c.cef_dialog_handler_t);
         v.client.get_download_handler = getter("download", c.cef_download_handler_t);
         v.client.get_request_handler = getter("request", c.cef_request_handler_t);
+        v.client.get_jsdialog_handler = getter("js", c.cef_jsdialog_handler_t);
+        v.client.get_permission_handler = getter("permission", c.cef_permission_handler_t);
         asks.install(v);
+        popups.install(v);
+        prompts.install(v);
         requests.install(v);
         v.life.on_after_created = onAfterCreated;
         v.life.on_before_close = onBeforeClose;
-        v.life.on_before_popup = onBeforePopup;
         v.load.on_loading_state_change = onLoadingState;
         v.load.on_load_error = onLoadError;
         v.display.on_address_change = onAddress;
@@ -177,9 +206,7 @@ pub const View = struct {
     pub fn open(v: *View) !void {
         var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
         info.size = @sizeOf(c.cef_window_info_t);
-        info.windowless_rendering_enabled = 1;
-        info.shared_texture_enabled = @intFromBool((v.textures or surface.in_memory == surface.on_gpu) and v.host.textures == .work);
-        info.runtime_style = c.CEF_RUNTIME_STYLE_ALLOY;
+        v.describe(&info);
         var settings: c.cef_browser_settings_t = std.mem.zeroes(c.cef_browser_settings_t);
         settings.size = @sizeOf(c.cef_browser_settings_t);
         settings.windowless_frame_rate = v.fps;
@@ -190,8 +217,19 @@ pub const View = struct {
             return error.CreateFailed;
     }
 
+    /// Says how CEF is to make the browser: without a window.
+    pub fn describe(v: *View, info: *c.cef_window_info_t) void {
+        info.windowless_rendering_enabled = 1;
+        // Of a popup the host says only later whether it wants textures.
+        const wanted = v.textures or v.id & popups.own_id != 0 or surface.in_memory == surface.on_gpu;
+        info.shared_texture_enabled = @intFromBool(wanted and v.host.textures == .work);
+        info.runtime_style = c.CEF_RUNTIME_STYLE_ALLOY;
+    }
+
     pub fn destroy(v: *View) void {
         const gpa = v.host.gpa;
+        for (v.early.items) |m| gpa.free(m.body);
+        v.early.deinit(gpa);
         ref.release(&v.profile.handler);
         gpa.free(v.url);
         gpa.destroy(v);
@@ -203,13 +241,33 @@ pub const View = struct {
         if (v.browser_host != null) v.browser_host.*.close_browser.?(v.browser_host, 1);
     }
 
+    /// Ends the host's part in a view that CEF has closed, or never made.
+    pub fn letGo(v: *View) void {
+        if (!v.held) return;
+        v.held = false;
+        v.closing = true; // should CEF make it after all
+        v.host.viewClosed(v.id);
+        ref.release(&v.client);
+    }
+
+    /// Whether the view is on its way, and is to be told of m once it is open.
+    pub fn keep(v: *View, m: Incoming) bool {
+        if (v.browser != null or v.closing) return false;
+        const body = v.host.gpa.dupe(u8, m.body) catch return false;
+        v.early.append(v.host.gpa, .{ .header = m.header, .body = body }) catch {
+            v.host.gpa.free(body);
+            return false;
+        };
+        return true;
+    }
+
     pub fn sendCdp(v: *View, message: []const u8) void {
         if (v.browser_host == null) return;
         _ = v.browser_host.*.send_dev_tools_message.?(v.browser_host, message.ptr, message.len);
     }
 
     fn checkSize(s: Size) !void {
-        if (s.width == 0 or s.height == 0 or s.width > 16384 or s.height > 16384) return error.BadSize;
+        if (s.width == 0 or s.height == 0 or s.width > max_side or s.height > max_side) return error.BadSize;
         if (!(s.scale >= 0.25 and s.scale <= 8)) return error.BadScale;
     }
 
@@ -222,21 +280,49 @@ pub const View = struct {
         pub fn close(v: *View, _: None) !void {
             v.close();
         }
+        /// Closes the view unless the page has its user asked and they stay.
+        pub fn request_close(v: *View, _: None) !void {
+            _ = try ready(v);
+            v.browser_host.*.close_browser.?(v.browser_host, 0);
+        }
+        /// Takes a popup, as `create` would have made it.
+        pub fn adopt(v: *View, p: Adopt) !void {
+            _ = try ready(v);
+            try checkSize(.{ .width = p.width, .height = p.height, .scale = p.scale });
+            v.fps = p.fps;
+            v.textures = p.textures;
+            v.navigations = p.navigations;
+            v.popups = p.popups;
+            v.browser_host.*.set_windowless_frame_rate.?(v.browser_host, v.fps);
+            try resize(v, .{ .width = p.width, .height = p.height, .scale = p.scale });
+        }
+        const Adopt = struct { width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false, navigations: bool = false, popups: bool = false };
+        /// Opens url beside the page, as a link its user wants in a tab.
+        pub fn open_link(v: *View, p: struct { url: []const u8 }) !void {
+            _ = try ready(v);
+            if (v.popups) try popups.openLink(v, p.url, c.CEF_WOD_NEW_FOREGROUND_TAB);
+        }
         pub fn load_url(v: *View, p: struct { url: []const u8 }) !void {
             const f = (try ready(v)).*.get_main_frame.?(v.browser) orelse return error.NoFrame;
             defer ref.release(f);
             var url = str.from(p.url);
             defer str.clear(&url);
+            prompts.withdrawDialog(v);
             f.*.load_url.?(f, &url);
         }
         pub fn back(v: *View, _: None) !void {
-            (try ready(v)).*.go_back.?(v.browser);
+            _ = try ready(v);
+            prompts.withdrawDialog(v);
+            v.browser.*.go_back.?(v.browser);
         }
         pub fn forward(v: *View, _: None) !void {
-            (try ready(v)).*.go_forward.?(v.browser);
+            _ = try ready(v);
+            prompts.withdrawDialog(v);
+            v.browser.*.go_forward.?(v.browser);
         }
         pub fn reload(v: *View, p: struct { ignore_cache: bool = false }) !void {
             const b = try ready(v);
+            prompts.withdrawDialog(v);
             if (p.ignore_cache) b.*.reload_ignore_cache.?(b) else b.*.reload.?(b);
         }
         pub fn stop(v: *View, _: None) !void {
@@ -288,6 +374,7 @@ pub const View = struct {
             clicks: c_int = 1,
         }) !void {
             _ = try ready(v);
+            v.watch.input(v);
             const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
             if (!p.up) v.asks.finishMenu(null); // or CEF ignores a press that asks for another
             const button = switch (p.button) {
@@ -300,6 +387,7 @@ pub const View = struct {
         pub fn mouse_wheel(v: *View, p: struct { x: c_int, y: c_int, modifiers: u32 = 0, dx: c_int = 0, dy: c_int = 0 }) !void {
             _ = try ready(v);
             const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
+            v.watch.input(v);
             const dx, const dy = v.wheel.deltas(p.dx, p.dy);
             v.browser_host.*.send_mouse_wheel_event.?(v.browser_host, &ev, dx, dy);
         }
@@ -338,6 +426,16 @@ pub const View = struct {
         /// Goes on with what a "navigation" or "certificate_error" asked, or not.
         pub fn answer(v: *View, p: struct { id: u32, yes: bool }) !void {
             try v.asks.answerDecision(p.id, p.yes);
+        }
+        pub fn answer_js_dialog(v: *View, p: struct { id: u32, yes: bool, text: []const u8 = "" }) !void {
+            try v.prompts.answerDialog(p.id, p.yes, p.text);
+        }
+        pub fn answer_permission(v: *View, p: struct { id: u32, result: prompts.Result }) !void {
+            try v.prompts.answerPermission(p.id, p.result);
+        }
+        /// Ends the process of a page that hangs, or waits on.
+        pub fn answer_unresponsive(v: *View, p: struct { id: u32, end: bool }) !void {
+            try v.watch.answer(v, p.id, p.end);
         }
         /// Downloads url as if a link to it had been saved.
         pub fn start_download(v: *View, p: struct { url: []const u8 }) !void {
@@ -388,12 +486,18 @@ pub const View = struct {
         v.observing = v.browser_host.*.add_dev_tools_message_observer.?(v.browser_host, ref.retain(&v.observer));
         if (v.closing) return v.close();
         v.event("opened", .{});
+        var early = v.early;
+        v.early = .empty;
+        defer early.deinit(v.host.gpa);
+        for (early.items) |m| v.host.receive(m);
     }
 
     fn onBeforeClose(self: [*c]c.cef_life_span_handler_t, b: Browser) callconv(.c) void {
         ref.release(b);
         const v = ref.parent(View, "life", self);
         v.asks.close(v.host.gpa);
+        v.prompts.close(v.host.gpa);
+        popups.openerClosed(v);
         for (&v.elements) |*e| for (&e.pictures) |*slot| if (slot.* != null) Element.drop(slot);
         // These hold the view, through the client and the observer.
         ref.release(v.observing);
@@ -402,34 +506,7 @@ pub const View = struct {
         v.observing = null;
         v.browser_host = null;
         v.browser = null;
-        v.host.viewClosed(v.id);
-        ref.release(&v.client); // the host's own reference
-    }
-
-    /// The host decides what a new window is, so none is opened here.
-    fn onBeforePopup(
-        self: [*c]c.cef_life_span_handler_t,
-        b: Browser,
-        f: Frame,
-        _: c_int,
-        url: [*c]const c.cef_string_t,
-        _: [*c]const c.cef_string_t,
-        disposition: c.cef_window_open_disposition_t,
-        gesture: c_int,
-        _: [*c]const c.cef_popup_features_t,
-        _: [*c]c.cef_window_info_t,
-        _: [*c][*c]c.cef_client_t,
-        _: [*c]c.cef_browser_settings_t,
-        _: [*c][*c]c.cef_dictionary_value_t,
-        _: [*c]c_int,
-    ) callconv(.c) c_int {
-        ref.release(b);
-        ref.release(f);
-        const v = ref.parent(View, "life", self);
-        const t = str.toUtf8(v.host.gpa, url) catch return 1;
-        defer v.host.gpa.free(t);
-        v.event("popup", .{ .url = t, .disposition = disposition, .user_gesture = gesture != 0 });
-        return 1;
+        v.letGo();
     }
 
     fn onLoadingState(self: [*c]c.cef_load_handler_t, b: Browser, loading: c_int, back: c_int, forward: c_int) callconv(.c) void {

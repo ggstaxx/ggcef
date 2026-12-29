@@ -22,6 +22,9 @@ import (
 // ErrClosed is returned once the helper or the view is gone.
 var ErrClosed = errors.New("ggcef: closed")
 
+// ErrCrashed is returned by a CDP or an Eval that the page crashed in.
+var ErrCrashed = errors.New("ggcef: the page crashed")
+
 // Options configure a helper process.
 type Options struct {
 	// App is the path of the helper: an application bundle on macOS, a directory

@@ -11,9 +11,11 @@ const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const Profile = @import("profile.zig").Profile;
 const Proxy = @import("profile.zig").Proxy;
+const PermissionState = @import("profile.zig").PermissionState;
+const own_id = @import("popups.zig").own_id;
 const c = api.c;
 
-pub const protocol_version = 7;
+pub const protocol_version = 8;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
@@ -22,6 +24,7 @@ pub const Host = struct {
     views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
     /// UI thread only. The views of a profile keep it after it left here.
     profiles: std.AutoHashMapUnmanaged(u32, *Profile) = .empty,
+    last_popup: u31 = 0,
     closing: bool = false,
     copier: ?surface.Copier = null,
     /// Whether CEF's textures can be copied to those the host is given.
@@ -146,19 +149,23 @@ pub const Host = struct {
         h.quitWhenEmpty();
     }
 
-    fn receive(h: *Host, m: ?Socket.Incoming) void {
+    pub fn receive(h: *Host, m: ?Socket.Incoming) void {
         const msg = m orelse return h.shutdown();
         defer h.gpa.free(msg.body);
         switch (msg.header.kind) {
-            .control => h.control(msg.header.view, msg.body),
-            .cdp => if (h.views.get(msg.header.view)) |v| v.sendCdp(msg.body),
+            .control => h.control(msg),
+            .cdp => if (h.views.get(msg.header.view)) |v| if (!v.keep(msg)) {
+                v.watch.input(v); // a key, for one
+                v.sendCdp(msg.body);
+            },
             .frame => {}, // only ever sent by us
         }
     }
 
     const Request = struct { id: u64 = 0, method: []const u8, params: std.json.Value = .null };
 
-    fn control(h: *Host, view: u32, body: []const u8) void {
+    fn control(h: *Host, m: Socket.Incoming) void {
+        const view, const body = .{ m.header.view, m.body };
         var arena: std.heap.ArenaAllocator = .init(h.gpa);
         defer arena.deinit();
         const req = std.json.parseFromSliceLeaky(Request, arena.allocator(), body, .{ .ignore_unknown_fields = true }) catch {
@@ -167,6 +174,7 @@ pub const Host = struct {
         const result = h.dispatch(arena.allocator(), view, req) catch |e| switch (e) {
             error.NotProbed => if (h.probeFirst(view, body)) return else |failed| failed,
             error.AnsweredLater => return,
+            error.NotOpen => if (h.views.get(view)) |v| if (v.keep(m)) return else e else e,
             else => e,
         };
         h.answer(view, req.id, req.method, result);
@@ -186,10 +194,11 @@ pub const Host = struct {
         if (std.mem.eql(u8, req.method, "shutdown")) return h.shutdown();
         if (std.mem.eql(u8, req.method, "create")) {
             if (h.closing) return error.ShuttingDown;
-            if (id == 0 or h.views.contains(id)) return error.BadViewId;
+            if (id == 0 or id & own_id != 0 or h.views.contains(id)) return error.BadViewId;
             const params = try parseParams(View.Create, arena, req.params);
             if (params.textures and h.textures == .unknown) return error.NotProbed;
-            const v = try View.create(h, id, params);
+            const profile = h.profiles.get(params.profile) orelse return error.NoSuchProfile;
+            const v = try View.init(h, id, profile, params);
             try h.views.put(h.gpa, id, v);
             v.open() catch |e| {
                 _ = h.views.remove(id);
@@ -215,6 +224,11 @@ pub const Host = struct {
             const params = try parseParams(struct { profile: u32, proxy: ?Proxy = null }, arena, req.params);
             const p = h.profiles.get(params.profile) orelse return error.NoSuchProfile;
             return p.setProxy(params.proxy);
+        }
+        if (std.mem.eql(u8, req.method, "set_permission")) {
+            const params = try parseParams(struct { profile: u32, origin: []const u8, kind: []const u8, state: PermissionState }, arena, req.params);
+            const p = h.profiles.get(params.profile) orelse return error.NoSuchProfile;
+            return p.setPermission(params.origin, params.kind, params.state);
         }
         if (std.mem.eql(u8, req.method, "close_profile")) {
             const params = try parseParams(struct { profile: u32 }, arena, req.params);

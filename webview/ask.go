@@ -150,10 +150,7 @@ func (v *View) MenuItems(m *ggcef.ContextMenu) []ggui.MenuItem {
 	if m.LinkURL != "" {
 		var group []ggui.MenuItem
 		if v.app.Popup != nil {
-			group = append(group, action("Open Link in New Tab", true, func() {
-				const newForegroundTab = 3
-				v.app.Popup(ggcef.Popup{URL: m.LinkURL, Disposition: newForegroundTab, UserGesture: true})
-			}))
+			group = append(group, action("Open Link in New Tab", true, func() { _ = v.OpenLink(m.LinkURL) }))
 		}
 		add(append(group, saved("Save Link As…", m.LinkURL), copied("Copy Link", m.LinkURL))...)
 	}

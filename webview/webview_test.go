@@ -36,7 +36,10 @@ type window struct {
 }
 
 // These run the real helper: the app of `zig build`, or GGCEF_APP.
-func open(t *testing.T, body string) *window {
+func open(t *testing.T, body string) *window { return openWith(t, ggcef.Handler{}, body) }
+
+// openWith is open for an application that has h.
+func openWith(t *testing.T, h ggcef.Handler, body string) *window {
 	t.Helper()
 	app := os.Getenv("GGCEF_APP")
 	if app == "" {
@@ -67,7 +70,7 @@ func open(t *testing.T, body string) *window {
 		fmt.Fprint(w, "<!doctype html>"+body)
 	}))
 	t.Cleanup(s.Close)
-	v, err := New(ctx, p.Default, ggcef.ViewOptions{URL: s.URL})
+	v, err := New(ctx, p.Default, ggcef.ViewOptions{URL: s.URL, Handler: h})
 	if err != nil {
 		t.Fatal(err)
 	}
