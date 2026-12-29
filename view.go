@@ -20,9 +20,10 @@ type ViewOptions struct {
 // the goroutine that reads from the helper, so they must not wait for the
 // helper: no CDP or NewView in them. Any may be nil.
 type Handler struct {
-	// Frame gets each painted frame, which is its to keep. The next one is
-	// painted when it returns, so a slow Frame lowers the frame rate only.
-	Frame       func(Frame)
+	// Frame gets each painted frame and must have it released once it is no
+	// longer shown. The view goes on with up to two unreleased ones; with
+	// three it waits, and then gives its latest picture.
+	Frame       func(*Frame)
 	PopupHidden func()
 	URL         func(string)
 	Title       func(string)
@@ -36,6 +37,9 @@ type Handler struct {
 	CDPEvent func(method string, params json.RawMessage)
 	// Closed is the last call.
 	Closed func()
+
+	// sessionEvent is told of the events of other targets the view is attached to.
+	sessionEvent func(session, method string)
 }
 
 type Loading struct {
@@ -347,11 +351,12 @@ func (v *View) evalSession(ctx context.Context, session, expression string, resu
 
 // ---- from the helper, on the reading goroutine ----
 
-func (v *View) frame(f Frame) {
-	if v.h.Frame != nil {
-		v.h.Frame(f)
+func (v *View) frame(f *Frame) {
+	if v.h.Frame == nil {
+		f.Release()
+		return
 	}
-	_ = v.post("frame_ack", map[string]any{"element": f.Element})
+	v.h.Frame(f)
 }
 
 func (v *View) cdp(b []byte) {
@@ -368,7 +373,11 @@ func (v *View) cdp(b []byte) {
 		return
 	}
 	if m.Method != "" {
-		if v.h.CDPEvent != nil && m.SessionID == "" {
+		if m.SessionID != "" {
+			if v.h.sessionEvent != nil {
+				v.h.sessionEvent(m.SessionID, m.Method)
+			}
+		} else if v.h.CDPEvent != nil {
 			v.h.CDPEvent(m.Method, m.Params)
 		}
 		return

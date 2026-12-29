@@ -22,7 +22,7 @@ pub fn build(b: *std.Build) void {
         .root_module = module(b, "helper/src/main.zig", target, optimize, cef),
     });
     browser.root_module.linkFramework("AppKit", .{});
-    browser.root_module.linkSystemLibrary("objc", .{});
+    linkSurfaces(browser.root_module);
     const subprocess = b.addExecutable(.{
         .name = "ggcef-subprocess",
         .root_module = module(b, "helper/src/subprocess.zig", target, optimize, cef),
@@ -45,7 +45,13 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     const tests = b.addTest(.{ .root_module = module(b, "helper/src/tests.zig", target, optimize, cef) });
+    linkSurfaces(tests.root_module);
     b.step("test", "Run the helper's unit tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+fn linkSurfaces(m: *std.Build.Module) void {
+    for ([_][]const u8{ "CoreFoundation", "IOSurface", "Metal" }) |f| m.linkFramework(f, .{});
+    m.linkSystemLibrary("objc", .{});
 }
 
 fn module(

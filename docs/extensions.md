@@ -20,6 +20,7 @@ Not done, or not known to work:
 - badges and icons of actions, context menus, commands, side panels, notifications
 - a worker's first moments: what it asks before `SetTabs` reaches it is answered by Chromium
 - installing from the Web Store, and changing extensions without a restart
+- `chrome.runtime.reload()`: it unloads the extension, which then stays away until a restart
 
 A CEF patch is worth it for what can not be done from outside: `activeTab` is the
 first candidate.

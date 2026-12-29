@@ -43,12 +43,32 @@ func (p *Process) companion(ctx context.Context) (*View, error) {
 			return v, nil
 		}
 	}
-	v, err := p.NewView(ctx, ViewOptions{URL: "chrome-extension://" + companionID + "/page.html", Width: 1, Height: 1})
+	var v *View // set before discovery is on, which is what brings the events
+	v, err := p.NewView(ctx, ViewOptions{
+		URL: "chrome-extension://" + companionID + "/page.html", Width: 1, Height: 1,
+		Handler: Handler{CDPEvent: func(method string, params json.RawMessage) {
+			var e struct {
+				TargetInfo workerTarget `json:"targetInfo"`
+			}
+			if method == "Target.targetCreated" && json.Unmarshal(params, &e) == nil && e.TargetInfo.ofExtension() {
+				go p.workerStarted(v, "")
+			}
+		}, sessionEvent: func(session, method string) {
+			// A worker that was stopped starts again as the same target.
+			if method == "Runtime.executionContextCreated" {
+				go p.workerStarted(v, session)
+			}
+		}},
+	})
 	if err != nil {
 		return nil, err
 	}
 	_ = v.SetHidden(true)
-	p.companionView, p.workers = v, nil // the sessions were the old one's
+	if err := v.CDP(ctx, "Target.setDiscoverTargets", map[string]any{"discover": true}, nil); err != nil {
+		_ = v.Close()
+		return nil, err
+	}
+	p.companionView = v
 	return v, nil
 }
 
@@ -150,8 +170,8 @@ func setWorker(ctx context.Context, c *View, session, script string) error {
 // extensions, see the change. Call it when a tab opens, closes or is switched
 // to, and before NewExtensionView.
 //
-// It attaches DevTools to each worker, which keeps the worker running. A worker
-// that starts later sees no tabs until the next SetTabs.
+// It attaches DevTools to each worker, also to those that start later, which
+// keeps the worker running.
 func (p *Process) SetTabs(ctx context.Context, tabs Tabs) error {
 	p.tabsMu.Lock()
 	defer p.tabsMu.Unlock()
@@ -175,22 +195,43 @@ func (p *Process) SetTabs(ctx context.Context, tabs Tabs) error {
 			return false
 		}
 	})
+	return errors.Join(append(errs, p.setWorkers(ctx, c, true))...)
+}
+
+// workerTarget is what DevTools says of a target.
+type workerTarget struct {
+	TargetID string `json:"targetId"`
+	Type     string `json:"type"`
+	URL      string `json:"url"`
+}
+
+func (t workerTarget) ofExtension() bool {
+	return t.Type == "service_worker" && strings.HasPrefix(t.URL, "chrome-extension://")
+}
+
+// setWorkers tells the workers of extensions the tabs: all, or only those that
+// have not been told of any. The caller holds tabsMu.
+func (p *Process) setWorkers(ctx context.Context, c *View, all bool) error {
+	if p.workersOf != c {
+		p.workersOf, p.workers = c, nil // the sessions were the old companion's
+	}
 	var targets struct {
-		TargetInfos []struct {
-			TargetID string `json:"targetId"`
-			Type     string `json:"type"`
-			URL      string `json:"url"`
-		} `json:"targetInfos"`
+		TargetInfos []workerTarget `json:"targetInfos"`
 	}
 	if err := c.CDP(ctx, "Target.getTargets", nil, &targets); err != nil {
 		return err
 	}
+	var errs []error
 	live := map[string]string{}
 	for _, t := range targets.TargetInfos {
-		if t.Type != "service_worker" || !strings.HasPrefix(t.URL, "chrome-extension://") {
+		if !t.ofExtension() {
 			continue
 		}
 		session := p.workers[t.TargetID]
+		if session != "" && !all {
+			live[t.TargetID] = session
+			continue
+		}
 		if session == "" {
 			var s struct {
 				SessionID string `json:"sessionId"`
@@ -200,8 +241,12 @@ func (p *Process) SetTabs(ctx context.Context, tabs Tabs) error {
 				continue
 			}
 			session = s.SessionID
+			if err := c.cdpSession(ctx, session, "Runtime.enable", nil, nil); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 		}
-		if err := setWorker(ctx, c, session, script); err != nil {
+		if err := setWorker(ctx, c, session, p.tabsScript); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", t.URL, err))
 			continue // attached anew the next time
 		}
@@ -209,6 +254,23 @@ func (p *Process) SetTabs(ctx context.Context, tabs Tabs) error {
 	}
 	p.workers = live
 	return errors.Join(errs...)
+}
+
+// workerStarted tells a worker the tabs: that of a session, or without one those
+// that are new. One that is gone again before it was told needs nothing, so
+// there is no error to report.
+func (p *Process) workerStarted(c *View, session string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p.tabsMu.Lock()
+	defer p.tabsMu.Unlock()
+	switch {
+	case p.tabsScript == "":
+	case session == "":
+		_ = p.setWorkers(ctx, c, false)
+	default:
+		_ = setWorker(ctx, c, session, p.tabsScript)
+	}
 }
 
 // extensionView is an open page of an extension.

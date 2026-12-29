@@ -94,9 +94,9 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 <input id=i style="position:absolute;left:10px;top:10px;width:200px;height:30px">
 <script>i.addEventListener("compositionend", e => window.ended = e.data)</script>`)
 
-	frames, titles, popups := make(chan Frame, 1000), make(chan string, 100), make(chan Popup, 10)
+	frames, titles, popups := make(chan *Frame, 1000), make(chan string, 100), make(chan Popup, 10)
 	v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Scale: 2, Handler: Handler{
-		Frame: func(f Frame) { frames <- f },
+		Frame: func(f *Frame) { frames <- f },
 		Title: func(s string) { titles <- s },
 		Popup: func(p Popup) { popups <- p },
 	}})
@@ -104,9 +104,14 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(ctx, t, "title", titles, func(s string) bool { return s == "first" })
-	blue := func(w, h int) func(Frame) bool {
-		return func(f Frame) bool {
-			px := f.BGRA[len(f.BGRA)-4:]
+	blue := func(w, h int) func(*Frame) bool {
+		return func(f *Frame) bool {
+			defer f.Release()
+			px := make([]byte, f.Width*f.Height*4)
+			if err := f.ReadPixels(px); err != nil {
+				t.Fatal(err)
+			}
+			px = px[len(px)-4:]
 			return f.Width == w && f.Height == h && px[0] == 0xf0 && px[1] == 0x80 && px[2] == 0x10
 		}
 	}
@@ -250,6 +255,15 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 	}
 	eventually(ctx, t, popup, `document.readyState === "complete" && !!chrome.tabs.__ggcef || null`, &ready)
 	seen("other")
+
+	// A worker that is stopped starts again when it is next needed.
+	for _, method := range []string{"ServiceWorker.enable", "ServiceWorker.stopAllWorkers"} {
+		if err := popup.CDP(ctx, method, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var again bool
+	eventually(ctx, t, popup, workers+`.then(r => r === "other" || null)`, &again)
 }
 
 // TestPublishedExtensions opens the popups of the unpacked extensions in

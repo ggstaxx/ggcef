@@ -3,11 +3,13 @@ const std = @import("std");
 const api = @import("api.zig");
 const ref = @import("ref.zig");
 const wire = @import("wire.zig");
+const mach = @import("mach.zig");
+const Copier = @import("surface_mac.zig").Copier;
 const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const c = api.c;
 
-pub const protocol_version = 1;
+pub const protocol_version = 2;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
@@ -15,9 +17,11 @@ pub const Host = struct {
     /// UI thread only. A view is here from its creation until CEF closed it.
     views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
     closing: bool = false,
+    /// Null without a GPU, where CEF paints in memory.
+    copier: ?Copier,
 
-    pub fn init(gpa: std.mem.Allocator, fd: c_int) Host {
-        return .{ .gpa = gpa, .socket = .{ .fd = fd, .gpa = gpa } };
+    pub fn init(gpa: std.mem.Allocator, fd: c_int, ports: mach.Port) Host {
+        return .{ .gpa = gpa, .socket = .{ .fd = fd, .ports = ports, .gpa = gpa }, .copier = .init() };
     }
 
     /// Runs once CEF can make browsers.

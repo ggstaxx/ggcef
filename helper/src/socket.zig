@@ -2,11 +2,14 @@
 //! CEF's UI thread never waits for the host.
 const std = @import("std");
 const wire = @import("wire.zig");
+const mach = @import("mach.zig");
 
-const Message = struct { header: [wire.header_len]u8, body: []u8, next: ?*Message = null };
+const Message = struct { header: [wire.header_len]u8, body: []u8, port: mach.Port, next: ?*Message = null };
 
 pub const Socket = struct {
     fd: c_int,
+    /// Where the ports that go with messages are sent.
+    ports: mach.Port,
     gpa: std.mem.Allocator,
     mutex: std.c.pthread_mutex_t = .{},
     cond: std.c.pthread_cond_t = .{},
@@ -16,10 +19,17 @@ pub const Socket = struct {
 
     /// Queues a message and takes ownership of body.
     pub fn send(s: *Socket, kind: wire.Kind, view: u32, body: []u8) void {
-        const m = s.gpa.create(Message) catch return s.gpa.free(body);
+        s.sendPort(kind, view, body, 0);
+    }
+
+    /// Queues a message that a Mach port goes with, and owns both. The host
+    /// has the port by the time it reads the message.
+    pub fn sendPort(s: *Socket, kind: wire.Kind, view: u32, body: []u8, port: mach.Port) void {
+        const m = s.gpa.create(Message) catch @panic("out of memory");
         m.* = .{
             .header = (wire.Header{ .len = @intCast(body.len), .kind = kind, .view = view }).encode(),
             .body = body,
+            .port = port,
         };
         _ = std.c.pthread_mutex_lock(&s.mutex);
         defer _ = std.c.pthread_mutex_unlock(&s.mutex);
@@ -30,6 +40,7 @@ pub const Socket = struct {
     }
 
     fn free(s: *Socket, m: *Message) void {
+        if (m.port != 0) mach.release(m.port);
         s.gpa.free(m.body);
         s.gpa.destroy(m);
     }
@@ -44,7 +55,7 @@ pub const Socket = struct {
             if (s.head == null) s.tail = null;
             _ = std.c.pthread_mutex_unlock(&s.mutex);
 
-            const ok = s.writeAll(&m.header) and s.writeAll(m.body);
+            const ok = (m.port == 0 or mach.send(s.ports, m.port)) and s.writeAll(&m.header) and s.writeAll(m.body);
             s.free(m);
             if (!ok) return s.close();
         }

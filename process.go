@@ -71,9 +71,10 @@ func (o Options) args() ([]string, error) {
 type Process struct {
 	Info Info
 
-	conn *os.File
-	cmd  *exec.Cmd
-	wmu  sync.Mutex
+	conn  *os.File
+	ports *surfacePort // read by the reading goroutine only
+	cmd   *exec.Cmd
+	wmu   sync.Mutex
 
 	mu     sync.Mutex
 	views  map[uint32]*View
@@ -90,6 +91,7 @@ type Process struct {
 	tabsScript     string
 	extensionViews []*extensionView
 	workers        map[string]string // DevTools target of a worker -> our session
+	workersOf      *View             // the companion the sessions are of
 
 	done chan struct{} // closed when the helper has exited
 	err  error         // set before done closes
@@ -126,10 +128,16 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 		syscall.Close(fds[1])
 		return nil, err
 	}
+	ports, err := newSurfacePort()
+	if err != nil {
+		syscall.Close(fds[0])
+		syscall.Close(fds[1])
+		return nil, err
+	}
 	conn, theirs := os.NewFile(uintptr(fds[0]), "ggcef"), os.NewFile(uintptr(fds[1]), "ggcef-helper")
 
 	cmd := exec.Command(filepath.Join(o.App, "Contents", "MacOS", "ggcef"), args...)
-	cmd.Env = append(os.Environ(), "GGCEF_FD=3")
+	cmd.Env = append(os.Environ(), "GGCEF_FD=3", "GGCEF_PORT="+ports.name)
 	cmd.ExtraFiles = []*os.File{theirs}
 	cmd.Stderr = o.Stderr
 	// Chromium's children may keep stderr open after the helper itself is gone.
@@ -138,10 +146,11 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 	theirs.Close()
 	if err != nil {
 		conn.Close()
+		ports.close()
 		return nil, fmt.Errorf("ggcef: start helper: %w", err)
 	}
 	p := &Process{
-		conn: conn, cmd: cmd, extensions: len(o.Extensions) > 0,
+		conn: conn, ports: ports, cmd: cmd, extensions: len(o.Extensions) > 0,
 		views: map[uint32]*View{}, calls: map[uint64]chan reply{},
 		done: make(chan struct{}),
 	}
@@ -198,6 +207,7 @@ func (p *Process) kill() {
 
 func (p *Process) run(ready chan<- Info) {
 	readErr := p.read(ready)
+	p.ports.close()
 	p.conn.Close() // the helper exits by itself when it loses its host
 	waitErr := p.cmd.Wait()
 	switch {
@@ -262,16 +272,29 @@ func (p *Process) read(ready chan<- Info) error {
 			continue
 		}
 		v := p.view(m.view)
-		if v == nil {
-			continue
-		}
 		if m.kind == kindCDP {
-			v.cdp(m.body)
+			if v != nil {
+				v.cdp(m.body)
+			}
 			continue
 		}
-		f, err := parseFrame(m.body)
+		h, err := parseFrame(m.body)
 		if err != nil {
 			return err
+		}
+		// Taken for a view that is gone too, or the next would get it.
+		s, err := p.ports.receive(p.cmd.Process.Pid)
+		if err != nil {
+			return err
+		}
+		if w, hgt := s.size(); w != h.width || hgt != h.height {
+			s.release()
+			return fmt.Errorf("%w: a %dx%d surface for a %dx%d frame", errMalformed, w, hgt, h.width, h.height)
+		}
+		f := &Frame{Element: h.element, Width: h.width, Height: h.height, X: h.x, Y: h.y, surface: s, id: h.surface, view: v}
+		if v == nil {
+			f.Release()
+			continue
 		}
 		v.frame(f)
 	}

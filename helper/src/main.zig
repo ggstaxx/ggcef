@@ -2,6 +2,7 @@
 const std = @import("std");
 const api = @import("api.zig");
 const app_mac = @import("app_mac.zig");
+const mach = @import("mach.zig");
 const paths = @import("paths.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
@@ -52,13 +53,15 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const fd = try std.fmt.parseInt(c_int, std.mem.span(env), 10);
     _ = unsetenv("GGCEF_FD");
+    const ports = try mach.connect(std.c.getenv("GGCEF_PORT") orelse return error.NoHostPort);
+    _ = unsetenv("GGCEF_PORT");
     // Chromium's children must not hold the socket open past our death.
     if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.BadSocket;
 
     var buf: paths.Path = undefined;
     try api.load(try paths.frameworks(&buf, "../Frameworks/", paths.framework_lib));
     try app_mac.init();
-    host = .init(std.heap.c_allocator, fd);
+    host = .init(std.heap.c_allocator, fd, ports);
     app.init();
 
     var settings: c.cef_settings_t = std.mem.zeroes(c.cef_settings_t);

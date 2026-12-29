@@ -11,9 +11,9 @@ import (
 
 const (
 	headerLen       = 12
-	frameHeaderLen  = 20
+	frameLen        = 24
 	maxBody         = 256 << 20
-	protocolVersion = 1
+	protocolVersion = 2
 )
 
 type kind uint8
@@ -67,29 +67,26 @@ const (
 	ElementPopup Element = 1 // an open <select>, drawn over the view
 )
 
-// Frame is a painted view or popup.
-type Frame struct {
-	Element       Element
-	Width, Height int // in physical pixels
-	X, Y          int // where a popup is, in the view's logical pixels
-	BGRA          []byte
+// frameHeader is the body of a frame message. A Mach port goes with it.
+type frameHeader struct {
+	surface       uint32
+	element       Element
+	width, height int
+	x, y          int
 }
 
-func parseFrame(b []byte) (Frame, error) {
-	if len(b) < frameHeaderLen {
-		return Frame{}, errMalformed
+func parseFrame(b []byte) (frameHeader, error) {
+	if len(b) != frameLen {
+		return frameHeader{}, errMalformed
 	}
 	u := func(i int) uint32 { return binary.LittleEndian.Uint32(b[i*4:]) }
-	f := Frame{
-		Element: Element(u(0)),
-		Width:   int(u(1)),
-		Height:  int(u(2)),
-		X:       int(int32(u(3))),
-		Y:       int(int32(u(4))),
-		BGRA:    b[frameHeaderLen:],
+	f := frameHeader{
+		surface: u(0), element: Element(u(1)),
+		width: int(u(2)), height: int(u(3)),
+		x: int(int32(u(4))), y: int(int32(u(5))),
 	}
-	if f.Element > ElementPopup || uint64(u(1))*uint64(u(2)) != uint64(len(f.BGRA))/4 || len(f.BGRA)%4 != 0 {
-		return Frame{}, fmt.Errorf("%w: %dx%d frame of %d bytes", errMalformed, f.Width, f.Height, len(f.BGRA))
+	if f.element > ElementPopup {
+		return frameHeader{}, fmt.Errorf("%w: frame of element %d", errMalformed, f.element)
 	}
 	return f, nil
 }

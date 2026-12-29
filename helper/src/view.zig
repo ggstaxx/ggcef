@@ -3,14 +3,17 @@ const std = @import("std");
 const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
+const surface_mac = @import("surface_mac.zig");
+const Surface = surface_mac.Surface;
 const Host = @import("host.zig").Host;
 const c = api.c;
 
 const Browser = [*c]c.cef_browser_t;
 const Frame = [*c]c.cef_frame_t;
 
-/// What a frame message's pixels are preceded by.
+/// The body of a frame message. The surface's Mach port goes with it.
 pub const FrameHeader = extern struct {
+    surface: u32,
     element: u32,
     width: u32,
     height: u32,
@@ -19,11 +22,66 @@ pub const FrameHeader = extern struct {
     y: i32,
 };
 
-/// A view or its popup. The host has one unacknowledged frame of each at most;
-/// what is painted meanwhile replaces the one waiting.
+/// The pictures of a view or of its popup. The host may hold all but one of
+/// them, so there is always one to paint in: what the host has not been sent
+/// yet is painted over, and it gets the latest once it lets another go.
 const Element = struct {
-    in_flight: bool = false,
-    waiting: ?[]u8 = null,
+    const Picture = struct {
+        surface: Surface,
+        head: FrameHeader,
+        state: enum { free, waiting, sent } = .free,
+    };
+
+    /// Made as they are needed: a host that lets go in time needs only two.
+    pictures: [4]?Picture = @splat(null),
+
+    /// A picture of the size to paint in.
+    fn take(e: *Element, id: *u32, width: u32, height: u32) !*Picture {
+        for (&e.pictures) |*slot| if (slot.*) |p| {
+            if (p.state != .sent and (p.head.width != width or p.head.height != height)) drop(slot);
+        };
+        var empty: ?*?Picture = null;
+        var free: ?*Picture = null;
+        for (&e.pictures) |*slot| if (slot.*) |*p| switch (p.state) {
+            .waiting => return p,
+            .free => free = p,
+            .sent => {},
+        } else {
+            empty = slot;
+        };
+        if (free) |p| return p;
+        const slot = empty.?;
+        id.* += 1;
+        slot.* = .{
+            .surface = try .create(width, height),
+            .head = .{ .surface = id.*, .element = 0, .width = width, .height = height, .x = 0, .y = 0 },
+        };
+        return &slot.*.?;
+    }
+
+    fn drop(slot: *?Picture) void {
+        slot.*.?.surface.destroy();
+        slot.* = null;
+    }
+
+    /// Whether the host may be given another.
+    fn hasRoom(e: *const Element) bool {
+        var sent: usize = 0;
+        for (e.pictures) |slot| if (slot) |p| {
+            sent += @intFromBool(p.state == .sent);
+        };
+        return sent < e.pictures.len - 1;
+    }
+
+    fn find(e: *Element, state: @FieldType(Picture, "state")) ?*Picture {
+        for (&e.pictures) |*slot| if (slot.*) |*p| if (p.state == state) return p;
+        return null;
+    }
+
+    /// Frees the memory of what nobody is looking at.
+    fn trim(e: *Element) void {
+        for (&e.pictures) |*slot| if (slot.*) |p| if (p.state == .free) drop(slot);
+    }
 };
 
 pub const View = struct {
@@ -46,6 +104,7 @@ pub const View = struct {
     closing: bool = false,
     popup: c.cef_rect_t = std.mem.zeroes(c.cef_rect_t),
     elements: [2]Element = .{ .{}, .{} },
+    last_surface: u32 = 0,
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
     pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60 };
@@ -76,6 +135,7 @@ pub const View = struct {
         v.render.on_popup_show = onPopupShow;
         v.render.on_popup_size = onPopupSize;
         v.render.on_paint = onPaint;
+        v.render.on_accelerated_paint = onAcceleratedPaint;
         v.observer.on_dev_tools_message = onCdp;
         return v;
     }
@@ -85,6 +145,7 @@ pub const View = struct {
         var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
         info.size = @sizeOf(c.cef_window_info_t);
         info.windowless_rendering_enabled = 1;
+        info.shared_texture_enabled = @intFromBool(v.host.copier != null);
         info.runtime_style = c.CEF_RUNTIME_STYLE_ALLOY;
         var settings: c.cef_browser_settings_t = std.mem.zeroes(c.cef_browser_settings_t);
         settings.size = @sizeOf(c.cef_browser_settings_t);
@@ -98,7 +159,7 @@ pub const View = struct {
 
     pub fn destroy(v: *View) void {
         const gpa = v.host.gpa;
-        for (v.elements) |e| if (e.waiting) |w| gpa.free(w);
+        for (&v.elements) |*e| for (&e.pictures) |*slot| if (slot.* != null) Element.drop(slot);
         gpa.free(v.url);
         gpa.destroy(v);
     }
@@ -159,18 +220,20 @@ pub const View = struct {
         pub fn set_hidden(v: *View, p: struct { hidden: bool }) !void {
             _ = try ready(v);
             v.browser_host.*.was_hidden.?(v.browser_host, @intFromBool(p.hidden));
+            if (p.hidden) for (&v.elements) |*e| e.trim();
         }
         pub fn set_focus(v: *View, p: struct { focus: bool }) !void {
             _ = try ready(v);
             v.browser_host.*.set_focus.?(v.browser_host, @intFromBool(p.focus));
         }
-        pub fn frame_ack(v: *View, p: struct { element: u1 = 0 }) !void {
-            const e = &v.elements[p.element];
-            e.in_flight = false;
-            if (e.waiting) |body| {
-                e.waiting = null;
-                v.sendFrame(e, body);
-            }
+        /// The host no longer reads the surface of a frame.
+        pub fn release_surface(v: *View, p: struct { surface: u32 }) !void {
+            for (&v.elements) |*e| for (&e.pictures) |*slot| if (slot.*) |*pic| {
+                if (pic.head.surface != p.surface or pic.state != .sent) continue;
+                pic.state = .free;
+                return v.sendWaiting(e);
+            };
+            return error.NoSuchSurface;
         }
         pub fn mouse_move(v: *View, p: struct { x: c_int, y: c_int, modifiers: u32 = 0, leave: bool = false }) !void {
             _ = try ready(v);
@@ -395,8 +458,8 @@ pub const View = struct {
         const v = ref.parent(View, "render", self);
         if (show != 0) return;
         const e = &v.elements[1];
-        if (e.waiting) |w| v.host.gpa.free(w);
-        e.waiting = null;
+        if (e.find(.waiting)) |p| p.state = .free;
+        e.trim();
         v.event("popup_hidden", .{});
     }
 
@@ -408,29 +471,53 @@ pub const View = struct {
     fn onPaint(self: [*c]c.cef_render_handler_t, b: Browser, kind: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, pixels: ?*const anyopaque, width: c_int, height: c_int) callconv(.c) void {
         ref.release(b);
         const v = ref.parent(View, "render", self);
-        const popup = kind == c.PET_POPUP;
-        const head: FrameHeader = .{
-            .element = @intFromBool(popup),
-            .width = @intCast(width),
-            .height = @intCast(height),
-            .x = if (popup) v.popup.x else 0,
-            .y = if (popup) v.popup.y else 0,
-        };
-        const n = @as(usize, head.width) * head.height * 4;
-        const gpa = v.host.gpa;
-        const body = gpa.alloc(u8, @sizeOf(FrameHeader) + n) catch return;
-        @memcpy(body[0..@sizeOf(FrameHeader)], std.mem.asBytes(&head));
-        @memcpy(body[@sizeOf(FrameHeader)..], @as([*]const u8, @ptrCast(pixels.?))[0..n]);
-
-        const e = &v.elements[head.element];
-        if (!e.in_flight) return v.sendFrame(e, body);
-        if (e.waiting) |w| gpa.free(w);
-        e.waiting = body;
+        v.paint(kind, @intCast(width), @intCast(height), .{ .memory = @ptrCast(pixels.?) }) catch |e| paintFailed(e);
     }
 
-    fn sendFrame(v: *View, e: *Element, body: []u8) void {
-        e.in_flight = true;
-        v.host.socket.send(.frame, v.id, body);
+    fn onAcceleratedPaint(self: [*c]c.cef_render_handler_t, b: Browser, kind: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, info: [*c]const c.cef_accelerated_paint_info_t) callconv(.c) void {
+        ref.release(b);
+        const v = ref.parent(View, "render", self);
+        if (info.*.format != c.CEF_COLOR_TYPE_BGRA_8888) return paintFailed(error.NotBgra);
+        const part = info.*.extra.visible_rect;
+        v.paint(kind, @intCast(part.width), @intCast(part.height), .{ .surface = .{
+            .ref = @ptrCast(info.*.shared_texture_io_surface.?),
+            .x = @intCast(part.x),
+            .y = @intCast(part.y),
+        } }) catch |e| paintFailed(e);
+    }
+
+    fn paintFailed(e: anyerror) void {
+        std.debug.print("ggcef: lost a frame: {t}\n", .{e});
+    }
+
+    /// CEF's pixels, which are only there during its call.
+    const Source = union(enum) {
+        memory: [*]const u8,
+        surface: struct { ref: surface_mac.Ref, x: usize, y: usize },
+    };
+
+    fn paint(v: *View, kind: c.cef_paint_element_type_t, width: u32, height: u32, source: Source) !void {
+        const popup = kind == c.PET_POPUP;
+        const e = &v.elements[@intFromBool(popup)];
+        const p = try e.take(&v.last_surface, width, height);
+        p.state = .free; // what waited is lost if this fails halfway
+        switch (source) {
+            .memory => |pixels| try p.surface.write(pixels, width, height),
+            .surface => |s| try v.host.copier.?.copy(s.ref, s.x, s.y, &p.surface, width, height),
+        }
+        p.head.element = @intFromBool(popup);
+        p.head.x = if (popup) v.popup.x else 0;
+        p.head.y = if (popup) v.popup.y else 0;
+        p.state = .waiting;
+        v.sendWaiting(e);
+    }
+
+    fn sendWaiting(v: *View, e: *Element) void {
+        if (!e.hasRoom()) return;
+        const p = e.find(.waiting) orelse return;
+        const body = v.host.gpa.dupe(u8, std.mem.asBytes(&p.head)) catch return;
+        p.state = .sent;
+        v.host.socket.sendPort(.frame, v.id, body, p.surface.port());
     }
 
     /// Everything DevTools says to this view, results and events alike.
