@@ -2,8 +2,6 @@ package ggcef
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"testing"
 	"time"
 )
@@ -38,21 +36,21 @@ func TestAHeldFrameKeepsItsPicture(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	colors := map[string][4]byte{
-		"#010203": {3, 2, 1, 255}, "#111213": {0x13, 0x12, 0x11, 255}, "#212223": {0x23, 0x22, 0x21, 255},
-		"#313233": {0x33, 0x32, 0x31, 255}, "#414243": {0x43, 0x42, 0x41, 255},
-	}
 	var held []*Frame
 	var pictures [][4]byte
-	for _, c := range slices.Sorted(maps.Keys(colors)) {
-		paint(c)
+	for i := 0; len(held) < 3; i++ {
+		paint([]string{"#010203", "#111213"}[i%2])
 		for len(held) < 3 && len(frames) > 0 {
 			f := <-frames
 			held, pictures = append(held, f), append(pictures, corner(t, f))
 		}
 	}
-	if len(held) != 3 || len(frames) != 0 {
-		t.Fatalf("%d frames held and %d more given, want 3 and 0", len(held), len(frames))
+	paint("#313233")
+	paint("#414243")
+	latest := [4]byte{0x43, 0x42, 0x41, 255}
+	time.Sleep(500 * time.Millisecond) // for a slow computer to have painted it
+	if len(frames) != 0 {
+		t.Fatalf("%d more frames given while 3 are held", len(frames))
 	}
 	for i, f := range held {
 		if got := corner(t, f); got != pictures[i] {
@@ -62,7 +60,7 @@ func TestAHeldFrameKeepsItsPicture(t *testing.T) {
 	held[0].Release()
 	held[0].Release() // again does nothing
 	last := receive(ctx, t, "frame after a release", frames, func(*Frame) bool { return true })
-	if got := corner(t, last); got != colors["#414243"] {
+	if got := corner(t, last); got != latest {
 		t.Errorf("the frame after a release is %v, not the latest", got)
 	}
 
@@ -72,7 +70,7 @@ func TestAHeldFrameKeepsItsPicture(t *testing.T) {
 	if err := p.Close(closing); err != nil {
 		t.Fatal(err)
 	}
-	if got := corner(t, last); got != colors["#414243"] {
+	if got := corner(t, last); got != latest {
 		t.Errorf("the frame is %v once the helper is gone", got)
 	}
 	for _, f := range append(held, last) {

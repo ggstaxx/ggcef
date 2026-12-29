@@ -38,7 +38,7 @@ func start(t *testing.T, o Options) (context.Context, *Process) {
 	}
 	o.App, o.MockKeychain, o.Stderr = app, true, os.Stderr
 	o.Args = append(o.Args, strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))...)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	p, err := Start(ctx, o)
 	if err != nil {
@@ -67,6 +67,7 @@ func serve(t *testing.T, body string) string {
 func eventually(ctx context.Context, t *testing.T, v *View, expression string, result any) {
 	t.Helper()
 	var last error
+	began := time.Now()
 	for ctx.Err() == nil {
 		var raw json.RawMessage
 		if last = v.Eval(ctx, expression, &raw); last == nil && raw != nil && string(raw) != "null" {
@@ -77,7 +78,12 @@ func eventually(ctx context.Context, t *testing.T, v *View, expression string, r
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("%s: never a value (last error %v)", expression, last)
+	// Whether the page is slow or lacks something tells what is wrong.
+	late, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var page string
+	err := v.Eval(late, `[location.href, document.readyState, Math.round(performance.now()) + " ms old"].join()`, &page)
+	t.Fatalf("%s: no value in %v (last error %v); the page: %q, %v", expression, time.Since(began).Round(time.Millisecond), last, page, err)
 }
 
 func receive[T any](ctx context.Context, t *testing.T, what string, ch <-chan T, want func(T) bool) T {

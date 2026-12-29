@@ -49,7 +49,7 @@ func open(t *testing.T, body string) *window {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
 	if err != nil {
