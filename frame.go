@@ -1,11 +1,13 @@
 package ggcef
 
 import (
+	"encoding/binary"
 	"image"
 	"sync"
 )
 
-// Frame is a painted view or popup, in memory the GPU and the helper share.
+// Frame is a painted view or popup, in memory shared with the helper. Its
+// picture is BGRA with premultiplied alpha.
 type Frame struct {
 	Element       Element
 	Width, Height int // in physical pixels
@@ -17,24 +19,42 @@ type Frame struct {
 	once    sync.Once
 }
 
-// Surface is the picture as an IOSurfaceRef: BGRA with premultiplied alpha. It is
-// valid, and its picture does not change, until Release.
-func (f *Frame) Surface() uintptr { return uintptr(f.surface) }
+// IOSurface is the picture as an IOSurfaceRef on macOS, which the GPU can draw as
+// it is, and 0 elsewhere. It is valid, and its picture does not change, until
+// Release.
+func (f *Frame) IOSurface() uintptr { return f.surface.ioSurface() }
 
 // ReadPixels copies the picture to dst as BGRA rows without padding. dst must
 // hold Width*Height*4 bytes.
 func (f *Frame) ReadPixels(dst []byte) error {
-	return f.surface.read(dst[:f.Width*f.Height*4], f.Width, f.Height)
+	row := f.Width * 4
+	dst = dst[:row*f.Height]
+	return f.surface.read(func(bgra []byte, stride int) {
+		if stride == row {
+			copy(dst, bgra)
+			return
+		}
+		for y := range f.Height {
+			copy(dst[y*row:][:row], bgra[y*stride:])
+		}
+	})
 }
 
 // RGBA is a copy of the picture.
 func (f *Frame) RGBA() (*image.RGBA, error) {
 	img := image.NewRGBA(image.Rect(0, 0, f.Width, f.Height))
-	if err := f.ReadPixels(img.Pix); err != nil {
+	err := f.surface.read(func(bgra []byte, stride int) {
+		for y := range f.Height {
+			from, to := bgra[y*stride:][:f.Width*4], img.Pix[y*img.Stride:][:f.Width*4]
+			for len(from) >= 4 && len(to) >= 4 {
+				p := binary.LittleEndian.Uint32(from)
+				binary.LittleEndian.PutUint32(to, p&0xff00ff00|p>>16&0xff|p&0xff<<16)
+				from, to = from[4:], to[4:]
+			}
+		}
+	})
+	if err != nil {
 		return nil, err
-	}
-	for i := 0; i < len(img.Pix); i += 4 {
-		img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
 	}
 	return img, nil
 }

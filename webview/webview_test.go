@@ -40,7 +40,7 @@ func open(t *testing.T, body string) *window {
 	t.Helper()
 	app := os.Getenv("GGCEF_APP")
 	if app == "" {
-		app = filepath.Join("..", "zig-out", "ggcef.app")
+		app = filepath.Join("..", "zig-out", ggcef.AppName())
 	}
 	if _, err := os.Stat(app); err != nil {
 		t.Skip("no helper; run zig build")
@@ -51,7 +51,7 @@ func open(t *testing.T, body string) *window {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
-	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true})
+	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ var (
 )
 
 func TestAPageIsShownAndTakesThePointer(t *testing.T) {
-	w := open(t, `<style>body{margin:0;background:blue;height:4000px}#g{position:absolute;top:1000px;width:100%;height:3000px;background:green}</style>.<div id=g></div>
+	w := open(t, `<style>html{scrollbar-width:none}body{margin:0;background:blue;height:4000px}#g{position:absolute;top:1000px;width:100%;height:3000px;background:green}</style>.<div id=g></div>
 <script>window.got=[];for (const n of ["mousedown","mouseup","dblclick","contextmenu","mouseleave"]) document.documentElement.addEventListener(n,e=>got.push(n+" "+e.clientX+","+e.clientY+" "+e.button+" "+e.detail))</script>`)
 	w.shows(200, 200, blue)
 	w.shows(10, 200, red) // and nothing of it outside

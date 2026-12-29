@@ -6,6 +6,7 @@ require (
 	github.com/ebitengine/purego v0.11.3
 	github.com/ironpark/ggfx v0.20.0
 	github.com/ironpark/ggui v0.40.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
@@ -16,6 +17,5 @@ require (
 	github.com/ironpark/svgx v0.5.2 // indirect
 	golang.org/x/image v0.49.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )

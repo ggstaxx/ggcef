@@ -139,17 +139,18 @@ func (s surface) size() (width, height int) {
 	return int(iosurface.width(uintptr(s))), int(iosurface.height(uintptr(s)))
 }
 
-func (s surface) read(dst []byte, width, height int) error {
+func (s surface) ioSurface() uintptr { return uintptr(s) }
+
+// read gives f the pixels, which are there until it returns.
+func (s surface) read(f func(bgra []byte, stride int)) error {
 	const readOnly = 1
 	if r := iosurface.lock(uintptr(s), readOnly, nil); r != 0 {
 		return fmt.Errorf("ggcef: lock surface: error %#x", uint32(r))
 	}
 	defer iosurface.unlock(uintptr(s), readOnly, nil)
+	_, height := s.size()
 	stride := int(iosurface.bytesPerRow(uintptr(s)))
-	src := unsafe.Slice((*byte)(iosurface.base(uintptr(s))), stride*height)
-	for y := range height {
-		copy(dst[y*width*4:][:width*4], src[y*stride:])
-	}
+	f(unsafe.Slice((*byte)(iosurface.base(uintptr(s))), stride*height), stride)
 	return nil
 }
 

@@ -118,16 +118,7 @@ func (v *View) frame(f *ggcef.Frame) {
 	if f.Element == ggcef.ElementPopup {
 		to = v.popup
 	}
-	img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.Surface(), Opaque: true}, f.Release)
-	if err != nil {
-		// No renderer that can share the surface.
-		if rgba, err := f.RGBA(); err == nil {
-			to.ShowPixels(rgba)
-		}
-		f.Release()
-	} else {
-		to.Show(img, nil)
-	}
+	show(to, f)
 	if f.Element == ggcef.ElementPopup {
 		v.mu.Lock()
 		v.now.popupAt = ggui.Rct(ggui.Pt(float64(f.X), float64(f.Y)),
@@ -135,6 +126,21 @@ func (v *View) frame(f *ggcef.Frame) {
 		v.mu.Unlock()
 		v.changed()
 	}
+}
+
+// show gives f to where it is shown, and has it released once it is not.
+func show(to *ggui.TextureViewController, f *ggcef.Frame) {
+	if s := f.IOSurface(); s != 0 {
+		if img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: s, Opaque: true}, f.Release); err == nil {
+			to.Show(img, nil)
+			return
+		}
+		// The renderer can not share it.
+	}
+	if rgba, err := f.RGBA(); err == nil {
+		to.ShowPixels(rgba)
+	}
+	f.Release()
 }
 
 func (v *View) loadingChanged(l ggcef.Loading) {

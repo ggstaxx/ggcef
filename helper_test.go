@@ -27,7 +27,7 @@ func start(t *testing.T, o Options) (context.Context, *Process) {
 	t.Helper()
 	o.App = os.Getenv("GGCEF_APP")
 	if o.App == "" {
-		o.App = filepath.Join("zig-out", "ggcef.app")
+		o.App = filepath.Join("zig-out", AppName())
 	}
 	if _, err := os.Stat(o.App); err != nil {
 		t.Skip("no helper; run zig build")
@@ -37,6 +37,7 @@ func start(t *testing.T, o Options) (context.Context, *Process) {
 		t.Fatal(err)
 	}
 	o.App, o.MockKeychain, o.Stderr = app, true, os.Stderr
+	o.Args = append(o.Args, strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))...)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	p, err := Start(ctx, o)
@@ -160,6 +161,7 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 func TestHelpersWithoutAProfileShareNothing(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp) // on Windows
 	url := serve(t, `text<script>localStorage.n = +(localStorage.n || 0) + 1</script>`)
 	var all []*Process
 	for range 2 {

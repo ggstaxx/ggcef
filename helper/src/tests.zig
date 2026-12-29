@@ -1,5 +1,7 @@
 test {
     _ = @import("wire.zig");
     _ = @import("ref.zig");
-    _ = @import("surface_mac.zig");
+    _ = @import("link.zig");
+    _ = @import("surface.zig");
+    _ = @import("wheel.zig");
 }

@@ -1,0 +1,47 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-24.04, ubuntu-24.04-arm, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: actions/cache@v4
+        with:
+          path: third_party/cef
+          key: cef-${{ matrix.os }}-${{ hashFiles('third_party/cef.lock', 'scripts/fetch-cef.sh') }}
+      - run: scripts/fetch-cef.sh
+      - name: Install what CEF and the tests need of a desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb libegl1 libgles2 libgl1-mesa-dri libnss3 libatk-bridge2.0-0t64 \
+            libcups2t64 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libasound2t64
+          # Ubuntu denies Chromium's sandbox to programs without an AppArmor profile.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: zig build
+      - run: zig build test
+      - run: go vet ./...
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} go test -count=1 -parallel 4 -timeout 5m ./...
+        env:
+          # See docs/platforms.md on virtual Macs.
+          GGCEF_TEST_ARGS: ${{ matrix.os == 'macos-15-intel' && '--disable-gpu' || '' }}

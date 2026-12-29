@@ -5,14 +5,16 @@ Chromium for [ggui](https://github.com/ironpark/ggui), in a helper process.
 - `helper/` is the process, in Zig over the C API of [CEF](https://github.com/chromiumembedded/cef). It draws pages off-screen.
 - The Go package drives it over a socket. It is pure Go and needs no cgo.
 
-An early prototype: macOS on arm64 only, and the API will change.
+An early prototype, and the API will change. It runs on macOS, Linux and Windows,
+on x64 and arm64; see [the differences](docs/platforms.md).
 
 ## Build
 
-Needs Zig 0.17.1 and the Xcode command line tools.
+Needs Zig 0.17.1, and on macOS the Xcode command line tools. On Windows run the
+script in Git's bash.
 
-    scripts/fetch-cef.sh        # about 100 MB, checked against third_party/cef.lock
-    zig build                   # zig-out/ggcef.app, signed ad hoc
+    scripts/fetch-cef.sh        # 110 to 310 MB, checked against third_party/cef.lock
+    zig build                   # zig-out/ggcef.app, signed ad hoc; elsewhere zig-out/ggcef/
     zig build test && go test ./...
 
 `go test` runs the real helper when it is built. To also open the popups of
@@ -25,7 +27,7 @@ to their parent directory.
 methods, and shows the page's cursor and `<select>` lists:
 
 ```go
-p, err := ggcef.Start(ctx, ggcef.Options{App: "zig-out/ggcef.app", DataDir: dir})
+p, err := ggcef.Start(ctx, ggcef.Options{App: filepath.Join("zig-out", ggcef.AppName()), DataDir: dir})
 page, err := webview.New(ctx, p, ggcef.ViewOptions{URL: "https://example.com"})
 // in a build:
 widget.Expanded(page.Widget())
@@ -47,16 +49,18 @@ v, err := p.NewView(ctx, ggcef.ViewOptions{
 err = v.Eval(ctx, `document.title`, &title)
 ```
 
-A frame is an IOSurface shared with the helper. ggfx draws it without a copy:
+A frame is in memory shared with the helper; `RGBA` and `ReadPixels` copy it. On
+macOS it is an IOSurface, which ggfx draws without a copy:
 
 ```go
-img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.Surface(), Opaque: true}, f.Release)
+img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.IOSurface(), Opaque: true}, f.Release)
 ```
 
 `GGCEF_BENCH=1 go test -run TestFrameRate -v` measures what frames cost.
 
 ### Not there yet
 
+- Frames shared on the GPU on Linux and Windows. Large ones cost more there.
 - JavaScript dialogs (`alert`, `confirm`, `prompt`) and permission prompts.
 - A folder given to a page has its structure for scripts, but not in a form that
   the page has Chromium submit.

@@ -3,8 +3,9 @@ const std = @import("std");
 const api = @import("api.zig");
 const ref = @import("ref.zig");
 const wire = @import("wire.zig");
-const mach = @import("mach.zig");
-const Copier = @import("surface_mac.zig").Copier;
+const link = @import("link.zig");
+const thread = @import("thread.zig");
+const Copier = @import("surface.zig").Copier;
 const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const c = api.c;
@@ -20,8 +21,8 @@ pub const Host = struct {
     /// Null without a GPU, where CEF paints in memory.
     copier: ?Copier,
 
-    pub fn init(gpa: std.mem.Allocator, fd: c_int, ports: mach.Port) Host {
-        return .{ .gpa = gpa, .socket = .{ .fd = fd, .ports = ports, .gpa = gpa }, .copier = .init() };
+    pub fn init(gpa: std.mem.Allocator, l: link.Link) Host {
+        return .{ .gpa = gpa, .socket = .{ .link = l, .gpa = gpa }, .copier = .init() };
     }
 
     /// Runs once CEF can make browsers.
@@ -31,8 +32,8 @@ pub const Host = struct {
             .cef = c.CEF_VERSION,
             .chromium = c.CHROME_VERSION_MAJOR,
         });
-        spawn(Host, writeLoop, h);
-        spawn(Host, readLoop, h);
+        thread.spawn(Host, writeLoop, h);
+        thread.spawn(Host, readLoop, h);
     }
 
     fn writeLoop(h: *Host) void {
@@ -42,19 +43,17 @@ pub const Host = struct {
     fn readLoop(h: *Host) void {
         while (h.socket.read()) |m| Task.post(h, m);
         Task.post(h, null);
-        // The host is gone. Whatever keeps CEF from closing, do not outlive it.
-        _ = std.c.nanosleep(&.{ .sec = 5, .nsec = 0 }, null);
+        // The host is gone. Whatever keeps CEF from closing, do not outlive it for
+        // long. A busy computer takes seconds, and a profile is being written.
+        thread.sleep(15_000);
         std.c._exit(1);
     }
 
     /// Lets the writer drain what was queued before the loop ended.
     pub fn flush(h: *Host) void {
         for (0..100) |_| {
-            _ = std.c.pthread_mutex_lock(&h.socket.mutex);
-            const empty = h.socket.head == null;
-            _ = std.c.pthread_mutex_unlock(&h.socket.mutex);
-            if (empty) return;
-            _ = std.c.nanosleep(&.{ .sec = 0, .nsec = 5_000_000 }, null);
+            if (h.socket.idle()) return;
+            thread.sleep(5);
         }
     }
 
@@ -167,15 +166,3 @@ const Task = struct {
         t.host.receive(t.message);
     }
 };
-
-fn spawn(comptime T: type, comptime f: fn (*T) void, arg: *T) void {
-    const entry = struct {
-        fn run(p: ?*anyopaque) callconv(.c) ?*anyopaque {
-            f(@ptrCast(@alignCast(p)));
-            return null;
-        }
-    };
-    var thread: std.c.pthread_t = undefined;
-    if (std.c.pthread_create(&thread, null, entry.run, arg) != .SUCCESS) @panic("no thread");
-    _ = std.c.pthread_detach(thread);
-}

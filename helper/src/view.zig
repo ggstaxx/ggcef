@@ -4,15 +4,17 @@ const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
 const asks = @import("asks.zig");
-const surface_mac = @import("surface_mac.zig");
-const Surface = surface_mac.Surface;
+const surface = @import("surface.zig");
+const Surface = surface.Surface;
+const Wheel = @import("wheel.zig").Wheel;
+const link = @import("link.zig");
 const Host = @import("host.zig").Host;
 const c = api.c;
 
 const Browser = [*c]c.cef_browser_t;
 const Frame = [*c]c.cef_frame_t;
 
-/// The body of a frame message. The surface's Mach port goes with it.
+/// The body of a frame message. A handle of the surface goes with it.
 pub const FrameHeader = extern struct {
     surface: u32,
     element: u32,
@@ -21,6 +23,10 @@ pub const FrameHeader = extern struct {
     /// Where a popup (an open <select>) is, in the view's logical pixels.
     x: i32,
     y: i32,
+    kind: surface.Kind = Surface.kind,
+    stride: u32,
+    /// The handle itself, on Windows.
+    handle: u64 = 0,
 };
 
 /// The pictures of a view or of its popup. The host may hold all but one of
@@ -53,9 +59,10 @@ const Element = struct {
         if (free) |p| return p;
         const slot = empty.?;
         id.* += 1;
+        const s: Surface = try .create(width, height);
         slot.* = .{
-            .surface = try .create(width, height),
-            .head = .{ .surface = id.*, .element = 0, .width = width, .height = height, .x = 0, .y = 0 },
+            .surface = s,
+            .head = .{ .surface = id.*, .element = 0, .width = width, .height = height, .x = 0, .y = 0, .stride = s.stride() },
         };
         return &slot.*.?;
     }
@@ -110,6 +117,7 @@ pub const View = struct {
     elements: [2]Element = .{ .{}, .{} },
     last_surface: u32 = 0,
     asks: asks.Asks = .{},
+    wheel: Wheel = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
     pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60 };
@@ -272,7 +280,8 @@ pub const View = struct {
         pub fn mouse_wheel(v: *View, p: struct { x: c_int, y: c_int, modifiers: u32 = 0, dx: c_int = 0, dy: c_int = 0 }) !void {
             _ = try ready(v);
             const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
-            v.browser_host.*.send_mouse_wheel_event.?(v.browser_host, &ev, p.dx, p.dy);
+            const dx, const dy = v.wheel.deltas(p.dx, p.dy);
+            v.browser_host.*.send_mouse_wheel_event.?(v.browser_host, &ev, dx, dy);
         }
         /// The composing text, with the caret at `cursor` UTF-16 units into it.
         pub fn ime_set_composition(v: *View, p: struct { text: []const u8, cursor: u32 }) !void {
@@ -515,11 +524,7 @@ pub const View = struct {
         const v = ref.parent(View, "render", self);
         if (info.*.format != c.CEF_COLOR_TYPE_BGRA_8888) return paintFailed(error.NotBgra);
         const part = info.*.extra.visible_rect;
-        v.paint(kind, @intCast(part.width), @intCast(part.height), .{ .surface = .{
-            .ref = @ptrCast(info.*.shared_texture_io_surface.?),
-            .x = @intCast(part.x),
-            .y = @intCast(part.y),
-        } }) catch |e| paintFailed(e);
+        v.paint(kind, @intCast(part.width), @intCast(part.height), .{ .surface = .of(info) }) catch |e| paintFailed(e);
     }
 
     fn paintFailed(e: anyerror) void {
@@ -529,7 +534,7 @@ pub const View = struct {
     /// CEF's pixels, which are only there during its call.
     const Source = union(enum) {
         memory: [*]const u8,
-        surface: struct { ref: surface_mac.Ref, x: usize, y: usize },
+        surface: surface.Painted,
     };
 
     fn paint(v: *View, kind: c.cef_paint_element_type_t, width: u32, height: u32, source: Source) !void {
@@ -539,7 +544,7 @@ pub const View = struct {
         p.state = .free; // what waited is lost if this fails halfway
         switch (source) {
             .memory => |pixels| try p.surface.write(pixels, width, height),
-            .surface => |s| try v.host.copier.?.copy(s.ref, s.x, s.y, &p.surface, width, height),
+            .surface => |s| try v.host.copier.?.copy(s, &p.surface, width, height),
         }
         p.head.element = @intFromBool(popup);
         p.head.x = if (popup) v.popup.x else 0;
@@ -551,9 +556,11 @@ pub const View = struct {
     fn sendWaiting(v: *View, e: *Element) void {
         if (!e.hasRoom()) return;
         const p = e.find(.waiting) orelse return;
-        const body = v.host.gpa.dupe(u8, std.mem.asBytes(&p.head)) catch return;
+        const handle = p.surface.share() catch |err| return paintFailed(err);
+        if (surface.handle_in_message) p.head.handle = @intCast(handle);
+        const body = v.host.gpa.dupe(u8, std.mem.asBytes(&p.head)) catch return link.release(handle);
         p.state = .sent;
-        v.host.socket.sendPort(.frame, v.id, body, p.surface.port());
+        v.host.socket.sendWith(.frame, v.id, body, handle);
     }
 
     /// Everything DevTools says to this view, results and events alike.

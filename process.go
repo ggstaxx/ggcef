@@ -4,6 +4,7 @@ package ggcef
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -23,7 +24,8 @@ var ErrClosed = errors.New("ggcef: closed")
 
 // Options configure a helper process.
 type Options struct {
-	// App is the path of ggcef.app.
+	// App is the path of the helper: an application bundle on macOS, a directory
+	// elsewhere. See AppName.
 	App string
 	// DataDir holds the browser profile. One process may use it at a time.
 	// Empty keeps the profile in memory, and what Chromium must have on disk
@@ -34,13 +36,50 @@ type Options struct {
 	// KeychainService and KeychainAccount name the item that holds the key
 	// cookies are encrypted with. Empty uses Chromium's.
 	KeychainService, KeychainAccount string
-	// MockKeychain encrypts with a fixed key and leaves the keychain alone. For tests.
+	// MockKeychain encrypts with a fixed key and leaves the keychain, or the
+	// keyring of a Linux desktop, alone. For tests.
 	MockKeychain bool
-	LogFile      string
+	// NoSandbox gives web pages all that this user can do. It is for containers
+	// that forbid the namespaces Chromium's sandbox on Linux is made of.
+	NoSandbox bool
+	LogFile   string
 	// Args are further Chromium switches.
 	Args []string
 	// Stderr receives the helper's stderr. Nil discards it.
 	Stderr io.Writer
+}
+
+// AppName is what zig build calls the helper it installs.
+func AppName() string {
+	if runtime.GOOS == "darwin" {
+		return "ggcef.app"
+	}
+	return "ggcef"
+}
+
+// executable is the helper's browser process.
+func executable(app string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(app, "Contents", "MacOS", "ggcef")
+	case "windows":
+		return filepath.Join(app, "ggcef.exe")
+	}
+	return filepath.Join(app, "ggcef")
+}
+
+// environment is this process's own, but for a locale that would have Chromium
+// on Linux lose file names that are not ASCII.
+func environment() []string {
+	env := os.Environ()
+	if runtime.GOOS != "linux" {
+		return env
+	}
+	locale := cmp.Or(os.Getenv("LC_ALL"), os.Getenv("LC_CTYPE"), os.Getenv("LANG"))
+	if l := strings.ToLower(locale); strings.Contains(l, "utf-8") || strings.Contains(l, "utf8") {
+		return env
+	}
+	return append(env, "LC_ALL=C.UTF-8")
 }
 
 func (o Options) args() ([]string, error) {
@@ -63,7 +102,15 @@ func (o Options) args() ([]string, error) {
 		args = append(args, "--load-extension="+strings.Join(dirs, ","))
 	}
 	if o.MockKeychain {
-		args = append(args, "--use-mock-keychain")
+		args = append(args, "--use-mock-keychain", "--password-store=basic")
+	}
+	if o.NoSandbox {
+		args = append(args, "--no-sandbox")
+	}
+	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		// A view needs no more. The GPU is reached through a display, and is
+		// tried for again and again.
+		args = append(args, "--ozone-platform=headless", "--disable-gpu")
 	}
 	return append(args, o.Args...), nil
 }
@@ -72,11 +119,10 @@ func (o Options) args() ([]string, error) {
 type Process struct {
 	Info Info
 
-	temp  string // removed once the helper has exited; may be empty
-	conn  *os.File
-	ports *surfacePort // read by the reading goroutine only
-	cmd   *exec.Cmd
-	wmu   sync.Mutex
+	temp string // removed once the helper has exited; may be empty
+	conn *link
+	cmd  *exec.Cmd
+	wmu  sync.Mutex
 
 	mu     sync.Mutex
 	views  map[uint32]*View
@@ -114,57 +160,35 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 	if err != nil {
 		return nil, err
 	}
-	syscall.ForkLock.RLock()
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
-	if err == nil {
-		syscall.CloseOnExec(fds[0])
-		syscall.CloseOnExec(fds[1])
-	}
-	syscall.ForkLock.RUnlock()
+	conn, err := newLink()
 	if err != nil {
-		return nil, os.NewSyscallError("socketpair", err)
-	}
-	// Nonblocking, so that Close interrupts a read.
-	if err := syscall.SetNonblock(fds[0], true); err != nil {
-		syscall.Close(fds[0])
-		syscall.Close(fds[1])
 		return nil, err
 	}
-	ports, err := newSurfacePort()
-	if err != nil {
-		syscall.Close(fds[0])
-		syscall.Close(fds[1])
-		return nil, err
-	}
-	conn, theirs := os.NewFile(uintptr(fds[0]), "ggcef"), os.NewFile(uintptr(fds[1]), "ggcef-helper")
-
 	var temp string
 	if o.DataDir == "" {
 		// Chromium's default is shared by every application that uses CEF.
 		if temp, err = os.MkdirTemp("", "ggcef-"); err != nil {
-			conn.Close()
-			theirs.Close()
-			ports.close()
+			conn.attached()
+			conn.close()
 			return nil, err
 		}
 		args = append(args, "--ggcef-temp-dir="+temp)
 	}
-	cmd := exec.Command(filepath.Join(o.App, "Contents", "MacOS", "ggcef"), args...)
-	cmd.Env = append(os.Environ(), "GGCEF_FD=3", "GGCEF_PORT="+ports.name)
-	cmd.ExtraFiles = []*os.File{theirs}
+	cmd := exec.Command(executable(o.App), args...)
+	cmd.Env = environment()
+	conn.attach(cmd)
 	cmd.Stderr = o.Stderr
 	// Chromium's children may keep stderr open after the helper itself is gone.
 	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Start()
-	theirs.Close()
+	conn.attached()
 	if err != nil {
-		conn.Close()
-		ports.close()
+		conn.close()
 		removeTemp(temp)
 		return nil, fmt.Errorf("ggcef: start helper: %w", err)
 	}
 	p := &Process{
-		temp: temp, conn: conn, ports: ports, cmd: cmd, extensions: len(o.Extensions) > 0,
+		temp: temp, conn: conn, cmd: cmd, extensions: len(o.Extensions) > 0,
 		views: map[uint32]*View{}, calls: map[uint64]chan reply{},
 		done: make(chan struct{}),
 	}
@@ -235,8 +259,7 @@ func removeTemp(dir string) {
 
 func (p *Process) run(ready chan<- Info) {
 	readErr := p.read(ready)
-	p.ports.close()
-	p.conn.Close() // the helper exits by itself when it loses its host
+	p.conn.close() // the helper exits by itself when it loses its host
 	waitErr := p.cmd.Wait()
 	removeTemp(p.temp)
 	switch {
@@ -312,13 +335,9 @@ func (p *Process) read(ready chan<- Info) error {
 			return err
 		}
 		// Taken for a view that is gone too, or the next would get it.
-		s, err := p.ports.receive(p.cmd.Process.Pid)
+		s, err := p.conn.surface(p.cmd.Process, h)
 		if err != nil {
 			return err
-		}
-		if w, hgt := s.size(); w != h.width || hgt != h.height {
-			s.release()
-			return fmt.Errorf("%w: a %dx%d surface for a %dx%d frame", errMalformed, w, hgt, h.width, h.height)
 		}
 		f := &Frame{Element: h.element, Width: h.width, Height: h.height, X: h.x, Y: h.y, surface: s, id: h.surface, view: v}
 		if v == nil {

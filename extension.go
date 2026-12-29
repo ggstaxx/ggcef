@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -29,7 +30,10 @@ var extensionShim string
 const companionID = "ghgcocmbbdaiondbpjkcgijciomhncpl"
 
 func companionDir(app string) string {
-	return filepath.Join(app, "Contents", "Resources", "companion")
+	if runtime.GOOS == "darwin" {
+		app = filepath.Join(app, "Contents", "Resources")
+	}
+	return filepath.Join(app, "companion")
 }
 
 // companion is a hidden view of the companion's page.

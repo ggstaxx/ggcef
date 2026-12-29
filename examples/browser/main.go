@@ -20,7 +20,7 @@ import (
 )
 
 func main() {
-	helper := flag.String("app", "zig-out/ggcef.app", "the helper's `path`")
+	helper := flag.String("app", filepath.Join("zig-out", ggcef.AppName()), "the helper's `path`")
 	data := flag.String("data", "", "the profile's `directory`; none keeps nothing")
 	extensions := flag.String("extensions", "", "`directories` of unpacked extensions, separated by commas")
 	flag.Parse()
