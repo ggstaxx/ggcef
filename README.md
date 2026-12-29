@@ -21,8 +21,21 @@ to their parent directory.
 
 ## Use
 
+`webview` is a page as a ggui widget. It takes the pointer, keys and input
+methods, and shows the page's cursor and `<select>` lists:
+
 ```go
 p, err := ggcef.Start(ctx, ggcef.Options{App: "zig-out/ggcef.app", DataDir: dir})
+page, err := webview.New(ctx, p, ggcef.ViewOptions{URL: "https://example.com"})
+// in a build:
+widget.Expanded(page.Widget())
+```
+
+`go run ./examples/browser https://example.com` is a small browser made of it.
+
+Without ggui, a view gives its frames and takes its input by itself:
+
+```go
 v, err := p.NewView(ctx, ggcef.ViewOptions{
 	URL: "https://example.com", Width: 1280, Height: 800, Scale: 2,
 	Handler: ggcef.Handler{Frame: func(f *ggcef.Frame) { frames <- f }},
@@ -37,5 +50,13 @@ img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.Surface
 ```
 
 `GGCEF_BENCH=1 go test -run TestFrameRate -v` measures what frames cost.
+
+### Not there yet
+
+- Dialogs of pages (`alert`, file choosers), downloads and a context menu.
+- Moving the focus out of a page with Tab.
+- Key codes are those of a US layout, and a page gets no `keydown` for a key an
+  input method took.
+- While a window is resized, the page is centered until its next frame.
 
 See [the protocol](docs/protocol.md) and [what works of extensions](docs/extensions.md).

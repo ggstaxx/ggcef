@@ -19,6 +19,12 @@ import (
 func startHelper(t *testing.T, o Options) (context.Context, *Process) {
 	t.Parallel()
 	t.Helper()
+	o.DataDir = t.TempDir()
+	return start(t, o)
+}
+
+func start(t *testing.T, o Options) (context.Context, *Process) {
+	t.Helper()
 	o.App = os.Getenv("GGCEF_APP")
 	if o.App == "" {
 		o.App = filepath.Join("zig-out", "ggcef.app")
@@ -31,7 +37,6 @@ func startHelper(t *testing.T, o Options) (context.Context, *Process) {
 		t.Fatal(err)
 	}
 	o.App, o.MockKeychain, o.Stderr = app, true, os.Stderr
-	o.DataDir = t.TempDir()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	p, err := Start(ctx, o)
@@ -129,9 +134,9 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 	var ok bool
 	eventually(ctx, t, v, `document.activeElement === i || null`, &ok)
 	for _, r := range "ab" {
-		_ = v.Key(KeyEvent{Type: KeyRawDown, WindowsKeyCode: int(r - 'a' + 'A'), Character: uint16(r), UnmodifiedCharacter: uint16(r)})
-		_ = v.Key(KeyEvent{Type: KeyChar, WindowsKeyCode: int(r), Character: uint16(r), UnmodifiedCharacter: uint16(r)})
-		_ = v.Key(KeyEvent{Type: KeyUp, WindowsKeyCode: int(r - 'a' + 'A'), Character: uint16(r), UnmodifiedCharacter: uint16(r)})
+		_ = v.Key(KeyEvent{Type: KeyDown, WindowsKeyCode: int(r - 'a' + 'A'), Key: string(r)})
+		_ = v.Key(KeyEvent{Type: KeyChar, Text: string(r)})
+		_ = v.Key(KeyEvent{Type: KeyUp, WindowsKeyCode: int(r - 'a' + 'A'), Key: string(r)})
 	}
 	_ = v.SetComposition("하", 1)
 	_ = v.SetComposition("한", 1)
@@ -150,6 +155,37 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	<-v.Done()
+}
+
+func TestHelpersWithoutAProfileShareNothing(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	url := serve(t, `text<script>localStorage.n = +(localStorage.n || 0) + 1</script>`)
+	var all []*Process
+	for range 2 {
+		ctx, p := start(t, Options{})
+		all = append(all, p)
+		v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 100, Height: 100, Scale: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n string
+		eventually(ctx, t, v, `localStorage.n`, &n)
+		if n != "1" {
+			t.Fatalf("the page was opened %s times before", n)
+		}
+	}
+	if dirs, _ := filepath.Glob(filepath.Join(tmp, "ggcef-*")); len(dirs) != 2 {
+		t.Errorf("the helpers use %q", dirs)
+	}
+	for _, p := range all {
+		if err := p.Close(t.Context()); err != nil {
+			t.Error(err)
+		}
+	}
+	if dirs, _ := filepath.Glob(filepath.Join(tmp, "ggcef-*")); len(dirs) != 0 {
+		t.Errorf("%q are left", dirs)
+	}
 }
 
 func TestTheHelperEndsWithItsHost(t *testing.T) {

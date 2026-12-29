@@ -72,6 +72,8 @@ pub fn main(init: std.process.Init) !u8 {
     if (flag(argv, "ggcef-data-dir")) |dir| {
         settings.root_cache_path = str.from(dir);
         settings.cache_path = str.from(dir);
+    } else if (flag(argv, "ggcef-temp-dir")) |dir| {
+        settings.root_cache_path = str.from(dir); // without a cache_path the profile is in memory
     }
     if (flag(argv, "ggcef-log-file")) |f| settings.log_file = str.from(f);
     if (flag(argv, "ggcef-keychain-service")) |s| settings.keychain_service_name = str.from(s);

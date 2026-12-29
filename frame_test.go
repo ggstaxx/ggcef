@@ -118,6 +118,6 @@ func TestAnOpenSelectIsAFrameOfItsOwn(t *testing.T) {
 		defer f.Release()
 		return f.Element == ElementPopup && f.X >= 10 && f.X <= 20 && f.Y >= 30 && f.Width >= 120
 	})
-	_ = v.Key(KeyEvent{Type: KeyRawDown, WindowsKeyCode: 0x1b, NativeKeyCode: 53})
+	_ = v.Key(KeyEvent{Type: KeyDown, WindowsKeyCode: 0x1b, Key: "Escape"})
 	receive(ctx, t, "end of the popup", hidden, func(bool) bool { return true })
 }

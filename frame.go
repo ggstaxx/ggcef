@@ -1,6 +1,9 @@
 package ggcef
 
-import "sync"
+import (
+	"image"
+	"sync"
+)
 
 // Frame is a painted view or popup, in memory the GPU and the helper share.
 type Frame struct {
@@ -22,6 +25,18 @@ func (f *Frame) Surface() uintptr { return uintptr(f.surface) }
 // hold Width*Height*4 bytes.
 func (f *Frame) ReadPixels(dst []byte) error {
 	return f.surface.read(dst[:f.Width*f.Height*4], f.Width, f.Height)
+}
+
+// RGBA is a copy of the picture.
+func (f *Frame) RGBA() (*image.RGBA, error) {
+	img := image.NewRGBA(image.Rect(0, 0, f.Width, f.Height))
+	if err := f.ReadPixels(img.Pix); err != nil {
+		return nil, err
+	}
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+2] = img.Pix[i+2], img.Pix[i]
+	}
+	return img, nil
 }
 
 // Release lets the view paint in the surface again. Call it when the GPU has

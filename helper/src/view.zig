@@ -90,6 +90,7 @@ pub const View = struct {
     load: c.cef_load_handler_t = undefined,
     display: c.cef_display_handler_t = undefined,
     render: c.cef_render_handler_t = undefined,
+    menu: c.cef_context_menu_handler_t = undefined,
     observer: c.cef_dev_tools_message_observer_t = undefined,
     refs: ref.Count = .{},
 
@@ -116,11 +117,12 @@ pub const View = struct {
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
         v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps };
-        inline for (.{ "client", "life", "load", "display", "render", "observer" }) |f| ref.init(View, f, v);
+        inline for (.{ "client", "life", "load", "display", "render", "menu", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
         v.client.get_display_handler = getter("display", c.cef_display_handler_t);
         v.client.get_render_handler = getter("render", c.cef_render_handler_t);
+        v.client.get_context_menu_handler = getter("menu", c.cef_context_menu_handler_t);
         v.life.on_after_created = onAfterCreated;
         v.life.on_before_close = onBeforeClose;
         v.life.on_before_popup = onBeforePopup;
@@ -136,6 +138,9 @@ pub const View = struct {
         v.render.on_popup_size = onPopupSize;
         v.render.on_paint = onPaint;
         v.render.on_accelerated_paint = onAcceleratedPaint;
+        v.render.on_ime_composition_range_changed = onCompositionRange;
+        v.render.on_virtual_keyboard_requested = onKeyboardRequested;
+        v.menu.run_context_menu = runContextMenu;
         v.observer.on_dev_tools_message = onCdp;
         return v;
     }
@@ -262,29 +267,6 @@ pub const View = struct {
             const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
             v.browser_host.*.send_mouse_wheel_event.?(v.browser_host, &ev, p.dx, p.dy);
         }
-        pub fn key(v: *View, p: struct {
-            type: enum { rawdown, up, char },
-            modifiers: u32 = 0,
-            windows_key_code: c_int = 0,
-            native_key_code: c_int = 0,
-            character: u16 = 0,
-            unmodified_character: u16 = 0,
-        }) !void {
-            _ = try ready(v);
-            var ev: c.cef_key_event_t = std.mem.zeroes(c.cef_key_event_t);
-            ev.size = @sizeOf(c.cef_key_event_t);
-            ev.type = @intCast(switch (p.type) {
-                .rawdown => c.KEYEVENT_RAWKEYDOWN,
-                .up => c.KEYEVENT_KEYUP,
-                .char => c.KEYEVENT_CHAR,
-            });
-            ev.modifiers = p.modifiers;
-            ev.windows_key_code = p.windows_key_code;
-            ev.native_key_code = p.native_key_code;
-            ev.character = p.character;
-            ev.unmodified_character = p.unmodified_character;
-            v.browser_host.*.send_key_event.?(v.browser_host, &ev);
-        }
         /// The composing text, with the caret at `cursor` UTF-16 units into it.
         pub fn ime_set_composition(v: *View, p: struct { text: []const u8, cursor: u32 }) !void {
             _ = try ready(v);
@@ -300,6 +282,10 @@ pub const View = struct {
             defer str.clear(&text);
             const none: c.cef_range_t = .{ .from = std.math.maxInt(u32), .to = std.math.maxInt(u32) };
             v.browser_host.*.ime_commit_text.?(v.browser_host, &text, &none, 0);
+        }
+        pub fn ime_finish(v: *View, _: None) !void {
+            _ = try ready(v);
+            v.browser_host.*.ime_finish_composing_text.?(v.browser_host, 0);
         }
         pub fn ime_cancel(v: *View, _: None) !void {
             _ = try ready(v);
@@ -466,6 +452,46 @@ pub const View = struct {
     fn onPopupSize(self: [*c]c.cef_render_handler_t, b: Browser, rect: [*c]const c.cef_rect_t) callconv(.c) void {
         ref.release(b);
         ref.parent(View, "render", self).popup = rect.*;
+    }
+
+    /// Where the characters being composed are.
+    fn onCompositionRange(self: [*c]c.cef_render_handler_t, b: Browser, _: [*c]const c.cef_range_t, count: usize, bounds: [*c]const c.cef_rect_t) callconv(.c) void {
+        ref.release(b);
+        if (count == 0) return;
+        const first = bounds[0];
+        const last = bounds[count - 1];
+        ref.parent(View, "render", self).event("composition", .{
+            .x = first.x,
+            .y = first.y,
+            // Of a composition that wraps, only where it begins.
+            .width = if (last.y == first.y) last.x + last.width - first.x else first.width,
+            .height = first.height,
+        });
+    }
+
+    /// CEF asks for a screen keyboard when a text field gets the focus.
+    fn onKeyboardRequested(self: [*c]c.cef_render_handler_t, b: Browser, mode: c.cef_text_input_mode_t) callconv(.c) void {
+        ref.release(b);
+        ref.parent(View, "render", self).event("text_input", .{ .active = mode != c.CEF_TEXT_INPUT_MODE_NONE });
+    }
+
+    /// A menu is the host's to show, so CEF's own is not.
+    fn runContextMenu(
+        self: [*c]c.cef_context_menu_handler_t,
+        b: Browser,
+        f: Frame,
+        params: [*c]c.cef_context_menu_params_t,
+        model: [*c]c.cef_menu_model_t,
+        callback: [*c]c.cef_run_context_menu_callback_t,
+    ) callconv(.c) c_int {
+        _ = self;
+        ref.release(b);
+        ref.release(f);
+        ref.release(params);
+        ref.release(model);
+        defer ref.release(callback);
+        callback.*.cancel.?(callback);
+        return 1;
     }
 
     fn onPaint(self: [*c]c.cef_render_handler_t, b: Browser, kind: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, pixels: ?*const anyopaque, width: c_int, height: c_int) callconv(.c) void {

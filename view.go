@@ -31,6 +31,10 @@ type Handler struct {
 	LoadError   func(LoadError)
 	Console     func(Console)
 	Cursor      func(CursorType)
+	// TextInput is told whether what has the focus in the page takes text.
+	TextInput func(active bool)
+	// Composition is told where the text of SetComposition is shown.
+	Composition func(Rect)
 	// Popup is told of a window the page wanted to open. None was opened.
 	Popup func(Popup)
 	// CDPEvent gets the events of the DevTools domains enabled over CDP.
@@ -61,14 +65,48 @@ type Console struct {
 	Line    int    `json:"line"`
 }
 
+// Rect is in the view's logical pixels.
+type Rect struct {
+	X      int `json:"x"`
+	Y      int `json:"y"`
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
 type Popup struct {
 	URL         string `json:"url"`
 	Disposition int    `json:"disposition"`
 	UserGesture bool   `json:"user_gesture"`
 }
 
-// CursorType is CEF's cef_cursor_type_t.
+// CursorType is CEF's cef_cursor_type_t, of which these are the common ones.
 type CursorType int
+
+const (
+	CursorPointer    CursorType = 0
+	CursorCross      CursorType = 1
+	CursorHand       CursorType = 2
+	CursorIBeam      CursorType = 3
+	CursorEResize    CursorType = 6
+	CursorNResize    CursorType = 7
+	CursorNEResize   CursorType = 8
+	CursorNWResize   CursorType = 9
+	CursorSResize    CursorType = 10
+	CursorSEResize   CursorType = 11
+	CursorSWResize   CursorType = 12
+	CursorWResize    CursorType = 13
+	CursorNSResize   CursorType = 14
+	CursorEWResize   CursorType = 15
+	CursorNESWResize CursorType = 16
+	CursorNWSEResize CursorType = 17
+	CursorColResize  CursorType = 18
+	CursorRowResize  CursorType = 19
+	CursorMove       CursorType = 29
+	CursorNoDrop     CursorType = 35
+	CursorNotAllowed CursorType = 38
+	CursorGrab       CursorType = 41
+	CursorGrabbing   CursorType = 42
+)
 
 // View is an off-screen browser.
 type View struct {
@@ -178,6 +216,9 @@ const (
 	ModMiddleButton Modifiers = 1 << 5
 	ModRightButton  Modifiers = 1 << 6
 	ModCommand      Modifiers = 1 << 7
+	// ModPrecise is set for a wheel event that says how far fingers moved on
+	// a trackpad, which the page follows without easing.
+	ModPrecise Modifiers = 1 << 14
 )
 
 type Button string
@@ -224,22 +265,59 @@ func (v *View) MouseWheel(e MouseEvent, dx, dy int) error {
 type KeyEventType string
 
 const (
-	KeyRawDown KeyEventType = "rawdown"
-	KeyUp      KeyEventType = "up"
-	KeyChar    KeyEventType = "char"
+	KeyDown KeyEventType = "rawKeyDown"
+	KeyUp   KeyEventType = "keyUp"
+	// KeyChar is the text a key typed, after its KeyDown.
+	KeyChar KeyEventType = "char"
 )
 
-// KeyEvent is a key going down or up, or a UTF-16 unit it typed.
+// KeyEvent is a key going down or up, or the text it typed.
 type KeyEvent struct {
-	Type                KeyEventType `json:"type"`
-	Modifiers           Modifiers    `json:"modifiers"`
-	WindowsKeyCode      int          `json:"windows_key_code"`
-	NativeKeyCode       int          `json:"native_key_code"`
-	Character           uint16       `json:"character"`
-	UnmodifiedCharacter uint16       `json:"unmodified_character"`
+	Type      KeyEventType
+	Modifiers Modifiers // of these the keys
+	Code      string    // the key by its place, as KeyboardEvent.code: "KeyA"
+	Key       string    // what it means, as KeyboardEvent.key: "a"
+	// WindowsKeyCode is KeyboardEvent.keyCode, by which Chromium knows the
+	// keys that edit and scroll.
+	WindowsKeyCode int
+	Text           string // of a KeyChar
+	Repeat         bool
+	// Commands are Chromium's editing commands the KeyDown stands for, such
+	// as "selectAll": what Cocoa makes of a chord on macOS, where Chromium
+	// does not do so itself.
+	Commands []string
 }
 
-func (v *View) Key(e KeyEvent) error { return v.post("key", e) }
+func (v *View) Key(e KeyEvent) error {
+	mods := 0
+	for i, m := range []Modifiers{ModAlt, ModControl, ModCommand, ModShift} {
+		if e.Modifiers&m != 0 {
+			mods |= 1 << i
+		}
+	}
+	params := map[string]any{"type": e.Type, "modifiers": mods}
+	for k, s := range map[string]string{"code": e.Code, "key": e.Key, "text": e.Text} {
+		if s != "" {
+			params[k] = s
+		}
+	}
+	if e.WindowsKeyCode != 0 {
+		params["windowsVirtualKeyCode"] = e.WindowsKeyCode
+	}
+	if e.Repeat {
+		params["autoRepeat"] = true
+	}
+	if len(e.Commands) > 0 {
+		params["commands"] = e.Commands
+	}
+	// DevTools keys, unlike CEF's, are the same on every OS. Nobody waits for
+	// the reply.
+	v.mu.Lock()
+	v.last++
+	id := v.last
+	v.mu.Unlock()
+	return v.sendCDP(id, "", "Input.dispatchKeyEvent", params)
+}
 
 // SetComposition shows text the input method is still composing, with the
 // caret cursor UTF-16 units into it.
@@ -251,6 +329,9 @@ func (v *View) SetComposition(text string, cursor int) error {
 func (v *View) CommitText(text string) error {
 	return v.post("ime_commit", map[string]any{"text": text})
 }
+
+// FinishComposition keeps the composition as it is.
+func (v *View) FinishComposition() error { return v.post("ime_finish", nil) }
 
 func (v *View) CancelComposition() error { return v.post("ime_cancel", nil) }
 
@@ -289,15 +370,7 @@ func (v *View) cdpSession(ctx context.Context, session, method string, params, r
 	if params == nil {
 		params = struct{}{}
 	}
-	request := map[string]any{"id": id, "method": method, "params": params}
-	if session != "" {
-		request["sessionId"] = session
-	}
-	body, err := json.Marshal(request)
-	if err != nil {
-		return err
-	}
-	if err := v.p.send(message{kind: kindCDP, view: v.id, body: body}); err != nil {
+	if err := v.sendCDP(id, session, method, params); err != nil {
 		return err
 	}
 	select {
@@ -314,6 +387,18 @@ func (v *View) cdpSession(ctx context.Context, session, method string, params, r
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (v *View) sendCDP(id int64, session, method string, params any) error {
+	request := map[string]any{"id": id, "method": method, "params": params}
+	if session != "" {
+		request["sessionId"] = session
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	return v.p.send(message{kind: kindCDP, view: v.id, body: body})
 }
 
 // Eval runs JavaScript in the page, waits for the promise it may give, and
@@ -420,6 +505,12 @@ func (v *View) event(name string, params json.RawMessage) {
 	case "cursor":
 		var p struct{ Type CursorType }
 		deliver(params, &p, func() { call(v.h.Cursor, p.Type) })
+	case "text_input":
+		var p struct{ Active bool }
+		deliver(params, &p, func() { call(v.h.TextInput, p.Active) })
+	case "composition":
+		var p Rect
+		deliver(params, &p, func() { call(v.h.Composition, p) })
 	case "popup":
 		var p Popup
 		deliver(params, &p, func() { call(v.h.Popup, p) })

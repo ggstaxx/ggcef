@@ -26,7 +26,8 @@ type Options struct {
 	// App is the path of ggcef.app.
 	App string
 	// DataDir holds the browser profile. One process may use it at a time.
-	// Empty keeps the profile in memory.
+	// Empty keeps the profile in memory, and what Chromium must have on disk
+	// in a temporary directory until the helper has exited.
 	DataDir string
 	// Extensions are the directories of unpacked extensions to load.
 	Extensions []string
@@ -71,6 +72,7 @@ func (o Options) args() ([]string, error) {
 type Process struct {
 	Info Info
 
+	temp  string // removed once the helper has exited; may be empty
 	conn  *os.File
 	ports *surfacePort // read by the reading goroutine only
 	cmd   *exec.Cmd
@@ -136,6 +138,17 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 	}
 	conn, theirs := os.NewFile(uintptr(fds[0]), "ggcef"), os.NewFile(uintptr(fds[1]), "ggcef-helper")
 
+	var temp string
+	if o.DataDir == "" {
+		// Chromium's default is shared by every application that uses CEF.
+		if temp, err = os.MkdirTemp("", "ggcef-"); err != nil {
+			conn.Close()
+			theirs.Close()
+			ports.close()
+			return nil, err
+		}
+		args = append(args, "--ggcef-temp-dir="+temp)
+	}
 	cmd := exec.Command(filepath.Join(o.App, "Contents", "MacOS", "ggcef"), args...)
 	cmd.Env = append(os.Environ(), "GGCEF_FD=3", "GGCEF_PORT="+ports.name)
 	cmd.ExtraFiles = []*os.File{theirs}
@@ -147,10 +160,11 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 	if err != nil {
 		conn.Close()
 		ports.close()
+		removeTemp(temp)
 		return nil, fmt.Errorf("ggcef: start helper: %w", err)
 	}
 	p := &Process{
-		conn: conn, ports: ports, cmd: cmd, extensions: len(o.Extensions) > 0,
+		temp: temp, conn: conn, ports: ports, cmd: cmd, extensions: len(o.Extensions) > 0,
 		views: map[uint32]*View{}, calls: map[uint64]chan reply{},
 		done: make(chan struct{}),
 	}
@@ -205,11 +219,26 @@ func (p *Process) kill() {
 	<-p.done
 }
 
+// removeTemp removes a helper's temporary directory. Chromium's other processes
+// end a little after the helper, and may write to it until then.
+func removeTemp(dir string) {
+	if dir == "" {
+		return
+	}
+	for range 20 {
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func (p *Process) run(ready chan<- Info) {
 	readErr := p.read(ready)
 	p.ports.close()
 	p.conn.Close() // the helper exits by itself when it loses its host
 	waitErr := p.cmd.Wait()
+	removeTemp(p.temp)
 	switch {
 	case errors.Is(readErr, errMalformed):
 		p.err = readErr
