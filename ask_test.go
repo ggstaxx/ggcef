@@ -18,7 +18,7 @@ import (
 func openAt(ctx context.Context, t *testing.T, p *Process, url string, h Handler) *View {
 	t.Helper()
 	h.Frame = nil
-	v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Handler: h})
+	v, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Handler: h})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,4 @@
-# Helper protocol, version 6
+# Helper protocol, version 7
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way
@@ -24,8 +24,18 @@ The host picks view ids and does not reuse them.
 **Control** bodies are JSON. The host sends `{"id", "method", "params"}` and gets
 `{"id"}` or `{"id", "error"}`; without an id it gets nothing, or a
 `protocol_error` event. The helper sends `{"event", "params"}`. The methods are
-the declarations of `View.Commands` in `helper/src/view.zig`, plus `create` and
-`shutdown`. The first event is `ready`, with the protocol version.
+the declarations of `View.Commands` in `helper/src/view.zig`, plus `create`,
+`shutdown` and those of profiles. The first event is `ready`, with the protocol
+version.
+
+`create_profile` makes a profile with the id `profile`, picked by the host as those
+of views are, kept in `path` or without one in memory. It is answered when views can
+be made in it, by giving `create` the id. Profile 0 is always there. `set_proxy`
+gives one a `proxy`, `{"server", "username", "password"}`, or with null the system's.
+`close_profile` lets go of one; its views keep it until they are closed.
+
+`navigation`, if `create` has `"navigations": true`, and `certificate_error` are
+questions: what they are about waits until `answer` with their `id` and `yes`.
 
 **Frame** bodies, from the helper only, are 40 bytes:
 

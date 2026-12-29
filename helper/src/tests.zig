@@ -4,4 +4,5 @@ test {
     _ = @import("link.zig");
     _ = @import("surface.zig");
     _ = @import("wheel.zig");
+    _ = @import("requests.zig");
 }

@@ -28,7 +28,7 @@ methods, and shows the page's cursor and `<select>` lists:
 
 ```go
 p, err := ggcef.Start(ctx, ggcef.Options{App: filepath.Join("zig-out", ggcef.AppName()), DataDir: dir})
-page, err := webview.New(ctx, p, ggcef.ViewOptions{URL: "https://example.com"})
+page, err := webview.New(ctx, p.Default, ggcef.ViewOptions{URL: "https://example.com"})
 // in a build:
 widget.Expanded(page.Widget())
 ```
@@ -37,12 +37,28 @@ Files are asked for, and downloads saved, with the system's dialogs, and a right
 click opens a menu. The `Download`, `FileDialog` and `ContextMenu` of
 `ViewOptions.Handler` replace each of these.
 
+Cookies, storage, logins and the way to the network belong to a profile. There is
+`p.Default`, and as many others as are opened, on disk or in memory:
+
+```go
+node, err := p.NewProfile(ctx, ggcef.ProfileOptions{
+	Name:  "node-a", // none keeps nothing
+	Proxy: &ggcef.Proxy{URL: "http://127.0.0.1:8123", Username: "u", Password: "p"},
+})
+page, err := webview.New(ctx, node, ggcef.ViewOptions{URL: "https://example.com"})
+```
+
+All of a profile goes through its proxy, also localhost, and WebRTC has no way
+around it. `Navigation`, `CertificateError` and `External` of `ViewOptions.Handler`
+decide where a page may go, which bad certificates to go on with, and what becomes
+of a link such as `mailto:`.
+
 `go run ./examples/browser https://example.com` is a small browser made of it.
 
 Without ggui, a view gives its frames and takes its input by itself:
 
 ```go
-v, err := p.NewView(ctx, ggcef.ViewOptions{
+v, err := p.Default.NewView(ctx, ggcef.ViewOptions{
 	URL: "https://example.com", Width: 1280, Height: 800, Scale: 2,
 	Handler: ggcef.Handler{Frame: func(f *ggcef.Frame) { frames <- f }},
 })

@@ -9,15 +9,19 @@ const surface = @import("surface.zig");
 const Probe = @import("probe.zig").Probe;
 const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
+const Profile = @import("profile.zig").Profile;
+const Proxy = @import("profile.zig").Proxy;
 const c = api.c;
 
-pub const protocol_version = 6;
+pub const protocol_version = 7;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
     socket: Socket,
     /// UI thread only. A view is here from its creation until CEF closed it.
     views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
+    /// UI thread only. The views of a profile keep it after it left here.
+    profiles: std.AutoHashMapUnmanaged(u32, *Profile) = .empty,
     closing: bool = false,
     copier: ?surface.Copier = null,
     /// Whether CEF's textures can be copied to those the host is given.
@@ -35,6 +39,8 @@ pub const Host = struct {
 
     /// Runs once CEF can make browsers.
     pub fn start(h: *Host) void {
+        const global = Profile.global(h) catch @panic("out of memory");
+        h.profiles.put(h.gpa, 0, global) catch @panic("out of memory");
         if (surface.in_memory == surface.on_gpu) { // there is nothing to choose
             h.copier = .init();
             h.textures = if (h.copier != null) .work else .fail;
@@ -83,6 +89,23 @@ pub const Host = struct {
         _ = h.views.remove(id);
         h.event(id, "closed", .{});
         h.quitWhenEmpty();
+    }
+
+    /// Lets go of what CEF has to be free of before it is shut down.
+    pub fn stop(h: *Host) void {
+        var it = h.profiles.valueIterator();
+        while (it.next()) |p| p.*.close();
+        h.profiles.clearRetainingCapacity();
+    }
+
+    /// Called by a profile that can have views now, or can not.
+    pub fn profileOpened(h: *Host, p: *Profile, result: anyerror!void) void {
+        h.answer(0, p.request, "create_profile", result);
+        result catch h.dropProfile(p.id);
+    }
+
+    fn dropProfile(h: *Host, id: u32) void {
+        if (h.profiles.fetchRemove(id)) |p| p.value.close();
     }
 
     fn quitWhenEmpty(h: *Host) void {
@@ -143,14 +166,19 @@ pub const Host = struct {
         };
         const result = h.dispatch(arena.allocator(), view, req) catch |e| switch (e) {
             error.NotProbed => if (h.probeFirst(view, body)) return else |failed| failed,
+            error.AnsweredLater => return,
             else => e,
         };
-        if (req.id == 0) {
-            result catch |e| h.event(view, "protocol_error", .{ .method = req.method, .message = @errorName(e) });
+        h.answer(view, req.id, req.method, result);
+    }
+
+    fn answer(h: *Host, view: u32, id: u64, method: []const u8, result: anyerror!void) void {
+        if (id == 0) {
+            result catch |e| h.event(view, "protocol_error", .{ .method = method, .message = @errorName(e) });
         } else if (result) |_| {
-            h.sendJson(view, .{ .id = req.id });
+            h.sendJson(view, .{ .id = id });
         } else |e| {
-            h.sendJson(view, .{ .id = req.id, .@"error" = @errorName(e) });
+            h.sendJson(view, .{ .id = id, .@"error" = @errorName(e) });
         }
     }
 
@@ -169,6 +197,29 @@ pub const Host = struct {
                 return e;
             };
             return;
+        }
+        if (std.mem.eql(u8, req.method, "create_profile")) {
+            if (h.closing) return error.ShuttingDown;
+            const params = try parseParams(Profile.Create, arena, req.params);
+            if (h.profiles.contains(params.profile)) return error.BadProfileId;
+            try h.profiles.ensureUnusedCapacity(h.gpa, 1);
+            const p = try Profile.init(h, params.profile);
+            h.profiles.putAssumeCapacity(params.profile, p);
+            p.open(params, req.id) catch |e| {
+                h.dropProfile(params.profile);
+                return e;
+            };
+            return error.AnsweredLater;
+        }
+        if (std.mem.eql(u8, req.method, "set_proxy")) {
+            const params = try parseParams(struct { profile: u32, proxy: ?Proxy = null }, arena, req.params);
+            const p = h.profiles.get(params.profile) orelse return error.NoSuchProfile;
+            return p.setProxy(params.proxy);
+        }
+        if (std.mem.eql(u8, req.method, "close_profile")) {
+            const params = try parseParams(struct { profile: u32 }, arena, req.params);
+            if (params.profile == 0) return error.BadProfileId;
+            return h.dropProfile(params.profile);
         }
         const v = h.views.get(id) orelse return error.NoSuchView;
         inline for (comptime std.meta.declarations(View.Commands)) |name| {

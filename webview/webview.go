@@ -43,13 +43,13 @@ type View struct {
 	port ggui.Port
 }
 
-// New opens a view. Its size and scale become those of the widget once that
+// New opens a view in the profile p. Its size and scale become those of the widget once that
 // is shown; until then it is hidden, as a page in a background tab is.
 //
 // o.Handler is the application's to use, but for Frame, which is not called:
 // the widget takes the frames. Without its Download, FileDialog or ContextMenu
 // the user is asked as AskDownload, AskFiles and ShowMenu do.
-func New(ctx context.Context, p *ggcef.Process, o ggcef.ViewOptions) (*View, error) {
+func New(ctx context.Context, p *ggcef.Profile, o ggcef.ViewOptions) (*View, error) {
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1280, 800
 	}

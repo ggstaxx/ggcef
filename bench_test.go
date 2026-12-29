@@ -51,7 +51,7 @@ func TestFrameRate(t *testing.T) {
 let n = 0; (function f() { document.body.style.background = "hsl(" + (n++ % 360) + ",80%,50%)"; requestAnimationFrame(f) })();
 </script>`)
 	var frames atomic.Int64
-	if _, err := p.NewView(ctx, ViewOptions{URL: url, Width: 1600, Height: 1000, Scale: 2, Handler: Handler{
+	if _, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 1600, Height: 1000, Scale: 2, Handler: Handler{
 		Frame: func(f *Frame) { frames.Add(1); f.Release() },
 	}}); err != nil {
 		t.Fatal(err)

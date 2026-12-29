@@ -38,14 +38,19 @@ func start(t *testing.T, o Options) (context.Context, *Process) {
 	}
 	o.App, o.MockKeychain, o.Stderr = app, true, os.Stderr
 	o.Args = append(o.Args, strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))...)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	patience := time.Minute
+	if end, ok := t.Deadline(); ok {
+		patience = min(patience, time.Until(end)-3*time.Second) // to tell what is wrong
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), patience)
 	t.Cleanup(cancel)
 	p, err := Start(ctx, o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Chromium writes its profile, for which a slow disk takes a while.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := p.Close(ctx); err != nil {
 			t.Errorf("Close: %v", err)
@@ -103,11 +108,11 @@ func receive[T any](ctx context.Context, t *testing.T, what string, ch <-chan T,
 func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
 	url := serve(t, `<title>first</title><style>body{margin:0;background:#1080f0}</style>
-<input id=i style="position:absolute;left:10px;top:10px;width:200px;height:30px">
+text <input id=i style="position:absolute;left:10px;top:10px;width:200px;height:30px">
 <script>i.addEventListener("compositionend", e => window.ended = e.data)</script>`)
 
 	frames, titles, popups := make(chan *Frame, 1000), make(chan string, 100), make(chan Popup, 10)
-	v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Scale: 2, Handler: Handler{
+	v, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300, Scale: 2, Handler: Handler{
 		Frame: func(f *Frame) { frames <- f },
 		Title: func(s string) { titles <- s },
 		Popup: func(p Popup) { popups <- p },
@@ -133,12 +138,13 @@ func TestAPageIsPaintedAndTakesInput(t *testing.T) {
 	}
 	receive(ctx, t, "blue 300x200 frame", frames, blue(300, 200))
 
+	var ok bool
+	eventually(ctx, t, v, `performance.getEntriesByName("first-contentful-paint").length > 0 || null`, &ok) // it takes no clicks before
 	at := MouseEvent{X: 50, Y: 25}
 	_ = v.SetFocus(true)
 	_ = v.MouseMove(at)
 	_ = v.MouseButton(at, ButtonLeft, false, 1)
 	_ = v.MouseButton(at, ButtonLeft, true, 1)
-	var ok bool
 	eventually(ctx, t, v, `document.activeElement === i || null`, &ok)
 	for _, r := range "ab" {
 		_ = v.Key(KeyEvent{Type: KeyDown, WindowsKeyCode: int(r - 'a' + 'A'), Key: string(r)})
@@ -173,7 +179,7 @@ func TestHelpersWithoutAProfileShareNothing(t *testing.T) {
 	for range 2 {
 		ctx, p := start(t, Options{})
 		all = append(all, p)
-		v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 100, Height: 100, Scale: 1})
+		v, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 100, Height: 100, Scale: 1})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,7 +204,7 @@ func TestHelpersWithoutAProfileShareNothing(t *testing.T) {
 
 func TestTheHelperEndsWithItsHost(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
-	if _, err := p.NewView(ctx, ViewOptions{Width: 100, Height: 100}); err != nil {
+	if _, err := p.Default.NewView(ctx, ViewOptions{Width: 100, Height: 100}); err != nil {
 		t.Fatal(err)
 	}
 	p.conn.Close() // what the death of the host looks like from the other end
@@ -226,7 +232,7 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 	}
 	ctx, p := startHelper(t, Options{Extensions: []string{dir}})
 	url := serve(t, `<title>page</title>`)
-	page, err := p.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300})
+	page, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +249,7 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 		t.Fatalf("the worker was told of tab %+v, not %d", got.Tab, pageID)
 	}
 	titles := make(chan string, 100)
-	other, err := p.NewView(ctx, ViewOptions{URL: serve(t, `<title>other</title>`), Width: 400, Height: 300, Handler: Handler{
+	other, err := p.Default.NewView(ctx, ViewOptions{URL: serve(t, `<title>other</title>`), Width: 400, Height: 300, Handler: Handler{
 		Title: func(s string) { titles <- s },
 	}})
 	if err != nil {
@@ -255,10 +261,10 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := p.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: page}); err != nil {
+	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: page}); err != nil {
 		t.Fatal(err)
 	}
-	popup, err := p.NewExtensionView(ctx, ViewOptions{
+	popup, err := p.Default.NewExtensionView(ctx, ViewOptions{
 		URL: "chrome-extension://" + got.ID + "/popup.html", Width: 300, Height: 200,
 	})
 	if err != nil {
@@ -294,7 +300,7 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 		}
 	}
 	seen("page")
-	if err := p.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: other}); err != nil {
+	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: other}); err != nil {
 		t.Fatal(err)
 	}
 	seen("other")
@@ -346,7 +352,7 @@ func testPublished(t *testing.T, dir string) {
 	console := func(who string) func(Console) {
 		return func(c Console) { t.Logf("%s console[%d]: %.300s (%s:%d)", who, c.Level, c.Message, c.Source, c.Line) }
 	}
-	page, err := p.NewView(ctx, ViewOptions{
+	page, err := p.Default.NewView(ctx, ViewOptions{
 		URL: serve(t, `<title>login</title><body style="background:#fff"><h1>Sign in</h1>
 <form><input name=username autocomplete=username><input type=password name=password><button>Go</button></form>`),
 		Width: 500, Height: 400, Handler: Handler{Console: console("page")},
@@ -354,10 +360,10 @@ func testPublished(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.SetTabs(ctx, Tabs{Views: []*View{page}, Active: page}); err != nil {
+	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{page}, Active: page}); err != nil {
 		t.Fatal(err)
 	}
-	popup, err := p.NewExtensionView(ctx, ViewOptions{
+	popup, err := p.Default.NewExtensionView(ctx, ViewOptions{
 		URL: "chrome-extension://" + unpackedID(dir) + "/" + manifest.Action.Popup, Width: 400, Height: 600,
 		Handler: Handler{Console: console("popup")},
 	})

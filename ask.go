@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"strings"
@@ -317,5 +318,87 @@ func (v *View) askContextMenu(params json.RawMessage) {
 			}
 			v.h.ContextMenu(m)
 		})
+	})
+}
+
+// Decision is a question with two answers, of which only the first counts. What
+// it is about waits for that.
+type Decision struct {
+	id       uint32
+	view     *View
+	answered atomic.Bool
+}
+
+func (d *Decision) Allow() error { return d.answer(true) }
+func (d *Decision) Deny() error  { return d.answer(false) }
+
+func (d *Decision) answer(yes bool) error {
+	if d.answered.Swap(true) {
+		return nil
+	}
+	return d.view.post("answer", map[string]any{"id": d.id, "yes": yes})
+}
+
+// Navigation is a page that is about to be loaded.
+type Navigation struct {
+	URL       string
+	MainFrame bool // or in a frame of the page
+	Decision
+}
+
+func (v *View) askNavigation(params json.RawMessage) {
+	var p struct {
+		ID        uint32 `json:"id"`
+		URL       string `json:"url"`
+		MainFrame bool   `json:"main_frame"`
+	}
+	deliver(params, &p, func() {
+		call(v.h.Navigation, &Navigation{URL: p.URL, MainFrame: p.MainFrame, Decision: Decision{id: p.ID, view: v}})
+	})
+}
+
+// CertificateError is a site whose certificate does not prove who it is. Once
+// allowed, Chromium does not ask again for that certificate on that host until
+// the profile is closed, whichever view goes there.
+type CertificateError struct {
+	URL         string
+	Code        int    // a Chromium net error
+	Certificate []byte // as DER; may be empty
+	Decision
+}
+
+func (e *CertificateError) Error() string {
+	if s := certificateErrors[e.Code]; s != "" {
+		return "ggcef: the certificate " + s
+	}
+	return fmt.Sprintf("ggcef: the certificate is bad (%d)", e.Code)
+}
+
+// Those of cef_net_error_list.h a user may meet.
+var certificateErrors = map[int]string{
+	-200: "is for another host",
+	-201: "has expired or is not valid yet",
+	-202: "is not from an authority this computer trusts",
+	-206: "has been revoked",
+	-207: "is invalid",
+	-208: "has a weak signature",
+	-211: "has a weak key",
+	-213: "is valid for too long",
+}
+
+func (v *View) askCertificate(params json.RawMessage) {
+	var p struct {
+		ID          uint32 `json:"id"`
+		URL         string `json:"url"`
+		Code        int    `json:"code"`
+		Certificate []byte `json:"certificate"`
+	}
+	deliver(params, &p, func() {
+		e := &CertificateError{URL: p.URL, Code: p.Code, Certificate: p.Certificate, Decision: Decision{id: p.ID, view: v}}
+		if v.h.CertificateError == nil {
+			_ = e.Deny()
+			return
+		}
+		v.h.CertificateError(e)
 	})
 }

@@ -42,7 +42,7 @@ jobs:
       - run: zig build
       - run: zig build test
       - run: go vet ./...
-      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} go test -count=1 -parallel 4 -timeout 5m ./...
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} go test -p 1 -count=1 -parallel 4 -timeout 5m ./...
         env:
           # See docs/platforms.md on virtual Macs.
           GGCEF_TEST_ARGS: ${{ matrix.os == 'macos-15-intel' && '--disable-gpu' || '' }}
@@ -54,8 +54,8 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           failed=0 # each says something of its own
-          GGFX_DIRECTX=warp go test -count=1 -parallel 4 -timeout 5m ./... || failed=1
-          GGFX_DIRECTX=warp,version=12 go test -count=1 -parallel 4 -timeout 5m ./webview || failed=1
+          GGFX_DIRECTX=warp go test -p 1 -count=1 -parallel 4 -timeout 5m ./... || failed=1
+          GGFX_DIRECTX=warp,version=12 go test -p 1 -count=1 -parallel 4 -timeout 5m ./webview || failed=1
           exit $failed
         env:
           GGCEF_TEST_ARGS: --use-angle=d3d11-warp --ignore-gpu-blocklist

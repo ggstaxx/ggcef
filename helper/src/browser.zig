@@ -73,6 +73,7 @@ pub fn run(argv: []const [*:0]const u8, args: *const c.cef_main_args_t, sandbox:
     }
     api.call("cef_run_message_loop", .{});
     host.flush();
+    host.stop();
     api.call("cef_shutdown", .{});
     return 0;
 }

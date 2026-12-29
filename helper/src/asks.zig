@@ -1,5 +1,6 @@
 //! What a page asks of its user and the host answers: where to save a
-//! download, which files to give, what to do from a context menu.
+//! download, which files to give, what to do from a context menu, and whether
+//! to go on with what requests.zig asks.
 const std = @import("std");
 const api = @import("api.zig");
 const ref = @import("ref.zig");
@@ -25,6 +26,7 @@ pub const Asks = struct {
     menu: [*c]c.cef_run_context_menu_callback_t = null, // whose question is `menu_id`
     menu_id: u32 = 0,
     downloads: std.AutoHashMapUnmanaged(u32, Download) = .empty,
+    decisions: std.AutoHashMapUnmanaged(u32, [*c]c.cef_callback_t) = .empty,
 
     /// Answers every question with no, and ends the downloads.
     pub fn close(a: *Asks, gpa: std.mem.Allocator) void {
@@ -33,6 +35,10 @@ pub const Asks = struct {
         a.dialogs.deinit(gpa);
         a.dialogs = .empty;
         a.finishMenu(null);
+        var decisions = a.decisions.valueIterator();
+        while (decisions.next()) |d| finishDecision(d.*, false);
+        a.decisions.deinit(gpa);
+        a.decisions = .empty;
         var downloads = a.downloads.valueIterator();
         while (downloads.next()) |d| {
             if (d.item != null) d.item.*.cancel.?(d.item);
@@ -69,7 +75,32 @@ pub const Asks = struct {
         if (command) |id| m.*.cont.?(m, id, c.EVENTFLAG_NONE) else m.*.cancel.?(m);
     }
 
+    /// Takes a question that is answered with yes or no, and returns its id. One
+    /// that can not be asked any more is answered with no.
+    pub fn decide(a: *Asks, v: *View, callback: [*c]c.cef_callback_t) ?u32 {
+        a.last += 1;
+        if (v.browser == null or v.closing) {
+            finishDecision(callback, false);
+            return null;
+        }
+        a.decisions.put(v.host.gpa, a.last, callback) catch {
+            finishDecision(callback, false);
+            return null;
+        };
+        return a.last;
+    }
+
+    fn finishDecision(callback: [*c]c.cef_callback_t, yes: bool) void {
+        defer ref.release(callback);
+        if (yes) callback.*.cont.?(callback) else callback.*.cancel.?(callback);
+    }
+
     // ---- the host's answers ----
+
+    pub fn answerDecision(a: *Asks, id: u32, yes: bool) !void {
+        const d = a.decisions.fetchRemove(id) orelse return error.NoSuchQuestion;
+        finishDecision(d.value, yes);
+    }
 
     pub fn answerDialog(a: *Asks, id: u32, paths: []const []const u8) !void {
         const d = a.dialogs.fetchRemove(id) orelse return error.NoSuchDialog;

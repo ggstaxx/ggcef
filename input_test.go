@@ -8,7 +8,7 @@ import (
 func TestInputIsReportedAndEdits(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
 	active, bounds := make(chan bool, 100), make(chan Rect, 100)
-	v, err := p.NewView(ctx, ViewOptions{
+	v, err := p.Default.NewView(ctx, ViewOptions{
 		URL: serve(t, `<body style="margin:0;height:3000px">text<input id=i style="position:absolute;left:30px;top:20px;width:300px;height:30px">
 <script>window.keys=[];for (const t of ["keydown","keypress","keyup"]) addEventListener(t, e => keys.push([t,e.code,e.key,e.keyCode,e.repeat,e.isTrusted].join()));
 window.menus=0;addEventListener("contextmenu",()=>menus++)</script>`),

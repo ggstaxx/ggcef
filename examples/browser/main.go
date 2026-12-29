@@ -68,7 +68,7 @@ func run(helper, data, extensions, url string) error {
 	field, noBack, noForward := ggui.State(url), ggui.State(true), ggui.State(true)
 	events := make(chan func(ggui.UI), 64) // until there is a window to run them in
 	var page *webview.View
-	page, err = webview.New(ctx, p, ggcef.ViewOptions{URL: url, Handler: ggcef.Handler{
+	page, err = webview.New(ctx, p.Default, ggcef.ViewOptions{URL: url, Handler: ggcef.Handler{
 		URL: func(s string) { events <- func(u ggui.UI) { u.Set(field, s) } },
 		Loading: func(l ggcef.Loading) {
 			events <- func(u ggui.UI) {

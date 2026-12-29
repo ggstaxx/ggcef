@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// Tabs are what extensions are to see as the tabs of the one browser window,
-// in order. Chromium knows each off-screen view as a tab but, having no window
+// Tabs are what extensions are to see as the tabs of the one browser window of a
+// profile, in order. Chromium knows each off-screen view as a tab but, having no window
 // to put them in, answers chrome.tabs.query and chrome.windows with nothing.
 type Tabs struct {
 	Views  []*View
@@ -37,7 +37,7 @@ func companionDir(app string) string {
 }
 
 // companion is a hidden view of the companion's page.
-func (p *Process) companion(ctx context.Context) (*View, error) {
+func (p *Profile) companion(ctx context.Context) (*View, error) {
 	p.companionMu.Lock()
 	defer p.companionMu.Unlock()
 	if v := p.companionView; v != nil {
@@ -54,6 +54,7 @@ func (p *Process) companion(ctx context.Context) (*View, error) {
 			var e struct {
 				TargetInfo workerTarget `json:"targetInfo"`
 			}
+			// One of another profile too, which setWorkers leaves alone.
 			if method == "Target.targetCreated" && json.Unmarshal(params, &e) == nil && e.TargetInfo.ofExtension() {
 				go p.workerStarted(v, "")
 			}
@@ -96,7 +97,7 @@ func (v *View) TabID(ctx context.Context) (int, error) {
 	if err := v.CDP(ctx, "Target.getTargetInfo", nil, &target); err != nil {
 		return 0, err
 	}
-	c, err := v.p.companion(ctx)
+	c, err := v.profile.companion(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -125,12 +126,15 @@ func (v *View) TabID(ctx context.Context) (int, error) {
 	return id, nil
 }
 
-func (t Tabs) script(ctx context.Context) (string, error) {
+func (p *Profile) script(ctx context.Context, t Tabs) (string, error) {
 	state := struct {
 		Tabs   []int `json:"tabs"`
 		Active int   `json:"active"`
 	}{Tabs: []int{}, Active: -1}
 	for _, v := range t.Views {
+		if v.profile != p {
+			return "", errors.New("ggcef: a tab is of another profile")
+		}
 		id, err := v.TabID(ctx)
 		if err != nil {
 			return "", err
@@ -176,10 +180,10 @@ func setWorker(ctx context.Context, c *View, session, script string) error {
 //
 // It attaches DevTools to each worker, also to those that start later, which
 // keeps the worker running.
-func (p *Process) SetTabs(ctx context.Context, tabs Tabs) error {
+func (p *Profile) SetTabs(ctx context.Context, tabs Tabs) error {
 	p.tabsMu.Lock()
 	defer p.tabsMu.Unlock()
-	script, err := tabs.script(ctx)
+	script, err := p.script(ctx, tabs)
 	if err != nil {
 		return err
 	}
@@ -207,6 +211,7 @@ type workerTarget struct {
 	TargetID string `json:"targetId"`
 	Type     string `json:"type"`
 	URL      string `json:"url"`
+	Context  string `json:"browserContextId"` // the profile
 }
 
 func (t workerTarget) ofExtension() bool {
@@ -215,9 +220,16 @@ func (t workerTarget) ofExtension() bool {
 
 // setWorkers tells the workers of extensions the tabs: all, or only those that
 // have not been told of any. The caller holds tabsMu.
-func (p *Process) setWorkers(ctx context.Context, c *View, all bool) error {
+func (p *Profile) setWorkers(ctx context.Context, c *View, all bool) error {
 	if p.workersOf != c {
-		p.workersOf, p.workers = c, nil // the sessions were the old companion's
+		// The sessions were the old companion's.
+		p.workersOf, p.workers = c, nil
+	}
+	var own struct {
+		TargetInfo workerTarget `json:"targetInfo"`
+	}
+	if err := c.CDP(ctx, "Target.getTargetInfo", nil, &own); err != nil {
+		return err
 	}
 	var targets struct {
 		TargetInfos []workerTarget `json:"targetInfos"`
@@ -228,7 +240,7 @@ func (p *Process) setWorkers(ctx context.Context, c *View, all bool) error {
 	var errs []error
 	live := map[string]string{}
 	for _, t := range targets.TargetInfos {
-		if !t.ofExtension() {
+		if !t.ofExtension() || t.Context != own.TargetInfo.Context {
 			continue
 		}
 		session := p.workers[t.TargetID]
@@ -263,7 +275,7 @@ func (p *Process) setWorkers(ctx context.Context, c *View, all bool) error {
 // workerStarted tells a worker the tabs: that of a session, or without one those
 // that are new. One that is gone again before it was told needs nothing, so
 // there is no error to report.
-func (p *Process) workerStarted(c *View, session string) {
+func (p *Profile) workerStarted(c *View, session string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	p.tabsMu.Lock()
@@ -301,7 +313,7 @@ func (e *extensionView) set(ctx context.Context, script string) error {
 
 // NewExtensionView opens a page of an extension, such as its popup or its
 // options, that sees the tabs of SetTabs.
-func (p *Process) NewExtensionView(ctx context.Context, o ViewOptions) (*View, error) {
+func (p *Profile) NewExtensionView(ctx context.Context, o ViewOptions) (*View, error) {
 	url := o.URL
 	o.URL = "" // the script has to be there before the page is
 	v, err := p.NewView(ctx, o)

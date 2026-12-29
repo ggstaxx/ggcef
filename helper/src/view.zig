@@ -4,11 +4,13 @@ const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
 const asks = @import("asks.zig");
+const requests = @import("requests.zig");
 const surface = @import("surface.zig");
 const Surface = surface.Surface;
 const Wheel = @import("wheel.zig").Wheel;
 const link = @import("link.zig");
 const Host = @import("host.zig").Host;
+const Profile = @import("profile.zig").Profile;
 const c = api.c;
 
 const Browser = [*c]c.cef_browser_t;
@@ -100,16 +102,23 @@ pub const View = struct {
     menu: c.cef_context_menu_handler_t = undefined,
     dialog: c.cef_dialog_handler_t = undefined,
     download: c.cef_download_handler_t = undefined,
+    request: c.cef_request_handler_t = undefined,
+    resource: c.cef_resource_request_handler_t = undefined,
     observer: c.cef_dev_tools_message_observer_t = undefined,
     refs: ref.Count = .{},
 
     host: *Host,
     id: u32,
+    profile: *Profile,
     url: []const u8,
     size: Size,
     fps: c_int,
     /// Whether the host draws pictures with the GPU, and does not read them.
     textures: bool,
+    /// Whether the host is asked before a page is loaded.
+    navigations: bool,
+    /// How often the proxy has asked who is there since the page began to load.
+    logins: std.atomic.Value(u32) = .init(0),
     browser: Browser = null,
     browser_host: [*c]c.cef_browser_host_t = null,
     observing: [*c]c.cef_registration_t = null,
@@ -121,16 +130,18 @@ pub const View = struct {
     wheel: Wheel = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
-    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false };
+    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false, navigations: bool = false, profile: u32 = 0 };
 
     pub fn create(h: *Host, id: u32, p: Create) !*View {
+        const profile = h.profiles.get(p.profile) orelse return error.NoSuchProfile;
         const size: Size = .{ .width = p.width, .height = p.height, .scale = p.scale };
         try checkSize(size);
         const url = try h.gpa.dupe(u8, p.url);
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
-        v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps, .textures = p.textures };
-        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "observer" }) |f| ref.init(View, f, v);
+        v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations };
+        _ = ref.retain(&profile.handler);
+        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
         v.client.get_display_handler = getter("display", c.cef_display_handler_t);
@@ -138,7 +149,9 @@ pub const View = struct {
         v.client.get_context_menu_handler = getter("menu", c.cef_context_menu_handler_t);
         v.client.get_dialog_handler = getter("dialog", c.cef_dialog_handler_t);
         v.client.get_download_handler = getter("download", c.cef_download_handler_t);
+        v.client.get_request_handler = getter("request", c.cef_request_handler_t);
         asks.install(v);
+        requests.install(v);
         v.life.on_after_created = onAfterCreated;
         v.life.on_before_close = onBeforeClose;
         v.life.on_before_popup = onBeforePopup;
@@ -173,13 +186,13 @@ pub const View = struct {
         settings.background_color = 0xffffffff;
         var url = str.from(v.url);
         defer str.clear(&url);
-        if (api.call("cef_browser_host_create_browser", .{ &info, ref.retain(&v.client), &url, &settings, null, null }) == 0)
+        if (api.call("cef_browser_host_create_browser", .{ &info, ref.retain(&v.client), &url, &settings, null, ref.retain(v.profile.context) }) == 0)
             return error.CreateFailed;
     }
 
     pub fn destroy(v: *View) void {
         const gpa = v.host.gpa;
-        for (&v.elements) |*e| for (&e.pictures) |*slot| if (slot.* != null) Element.drop(slot);
+        ref.release(&v.profile.handler);
         gpa.free(v.url);
         gpa.destroy(v);
     }
@@ -322,6 +335,10 @@ pub const View = struct {
         pub fn answer_context_menu(v: *View, p: struct { id: u32, command: ?c_int = null }) !void {
             try v.asks.answerMenu(p.id, p.command);
         }
+        /// Goes on with what a "navigation" or "certificate_error" asked, or not.
+        pub fn answer(v: *View, p: struct { id: u32, yes: bool }) !void {
+            try v.asks.answerDecision(p.id, p.yes);
+        }
         /// Downloads url as if a link to it had been saved.
         pub fn start_download(v: *View, p: struct { url: []const u8 }) !void {
             _ = try ready(v);
@@ -377,6 +394,7 @@ pub const View = struct {
         ref.release(b);
         const v = ref.parent(View, "life", self);
         v.asks.close(v.host.gpa);
+        for (&v.elements) |*e| for (&e.pictures) |*slot| if (slot.* != null) Element.drop(slot);
         // These hold the view, through the client and the observer.
         ref.release(v.observing);
         ref.release(v.browser_host);
@@ -416,7 +434,9 @@ pub const View = struct {
 
     fn onLoadingState(self: [*c]c.cef_load_handler_t, b: Browser, loading: c_int, back: c_int, forward: c_int) callconv(.c) void {
         ref.release(b);
-        ref.parent(View, "load", self).event("loading", .{
+        const v = ref.parent(View, "load", self);
+        v.logins.store(0, .monotonic);
+        v.event("loading", .{
             .loading = loading != 0,
             .can_go_back = back != 0,
             .can_go_forward = forward != 0,

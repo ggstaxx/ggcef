@@ -23,7 +23,7 @@ func TestAHeldFrameKeepsItsPicture(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
 	url := serve(t, `<body style="margin:0;height:100vh;background:#fff">`)
 	frames := make(chan *Frame, 1000)
-	v, err := p.NewView(ctx, ViewOptions{URL: url, Width: 64, Height: 64, Handler: Handler{
+	v, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 64, Height: 64, Handler: Handler{
 		Frame: func(f *Frame) { frames <- f },
 	}})
 	if err != nil {
@@ -83,7 +83,7 @@ func TestAHeldFrameKeepsItsPicture(t *testing.T) {
 func TestAFrameIsPaintedWithoutAGPU(t *testing.T) {
 	ctx, p := startHelper(t, Options{Args: []string{"--disable-gpu"}})
 	frames := make(chan *Frame, 1000)
-	if _, err := p.NewView(ctx, ViewOptions{
+	if _, err := p.Default.NewView(ctx, ViewOptions{
 		URL: serve(t, `<body style="background:#1080f0">`), Width: 101, Height: 57,
 		Handler: Handler{Frame: func(f *Frame) { frames <- f }},
 	}); err != nil {
@@ -98,7 +98,7 @@ func TestAFrameIsPaintedWithoutAGPU(t *testing.T) {
 func TestAnOpenSelectIsAFrameOfItsOwn(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
 	frames, hidden := make(chan *Frame, 1000), make(chan bool, 10)
-	v, err := p.NewView(ctx, ViewOptions{
+	v, err := p.Default.NewView(ctx, ViewOptions{
 		URL:   serve(t, `<body style="margin:0"><select id=s style="position:absolute;left:20px;top:10px;width:120px;height:30px"><option>a<option>b</select>`),
 		Width: 300, Height: 200,
 		Handler: Handler{Frame: func(f *Frame) { frames <- f }, PopupHidden: func() { hidden <- true }},
@@ -127,7 +127,7 @@ func TestAnOpenSelectIsAFrameOfItsOwn(t *testing.T) {
 func TestTexturesComeInMemoryOnceStopped(t *testing.T) {
 	ctx, p := startHelper(t, Options{})
 	frames := make(chan *Frame, 1000)
-	v, err := p.NewView(ctx, ViewOptions{
+	v, err := p.Default.NewView(ctx, ViewOptions{
 		URL: serve(t, `<body style="background:#1080f0">`), Width: 101, Height: 57, Textures: true,
 		Handler: Handler{Frame: func(f *Frame) { frames <- f }},
 	})

@@ -41,6 +41,18 @@ type Handler struct {
 	Composition func(Rect)
 	// Popup is told of a window the page wanted to open. None was opened.
 	Popup func(Popup)
+	// Navigation is asked before a page is loaded, in a frame too, and for each
+	// address it is redirected to. Without it all are. It is not asked of
+	// about:blank, of what the back button still has, and of a page that a
+	// service worker its site left here answers for: what must not be reached at
+	// all is for a Proxy to refuse.
+	Navigation func(*Navigation)
+	// External is told of a link to another program, such as mailto:. Nothing
+	// is started.
+	External func(ExternalLink)
+	// CertificateError is asked whether to go on to a site whose certificate is
+	// bad. Without it none is.
+	CertificateError func(*CertificateError)
 	// Download is asked where to save a file. Without it nothing is downloaded.
 	Download        func(*Download)
 	DownloadUpdated func(DownloadUpdate)
@@ -84,6 +96,13 @@ type Rect struct {
 	Height int `json:"height"`
 }
 
+// ExternalLink is an address some other program is for.
+type ExternalLink struct {
+	URL         string `json:"url"`
+	MainFrame   bool   `json:"main_frame"` // or in a frame of the page
+	UserGesture bool   `json:"user_gesture"`
+}
+
 type Popup struct {
 	URL         string `json:"url"`
 	Disposition int    `json:"disposition"`
@@ -121,9 +140,10 @@ const (
 
 // View is an off-screen browser.
 type View struct {
-	p  *Process
-	id uint32
-	h  Handler
+	p       *Process
+	profile *Profile
+	id      uint32
+	h       Handler
 
 	opened chan struct{}
 	done   chan struct{}
@@ -134,10 +154,11 @@ type View struct {
 	tabID int // 0 until asked for
 }
 
-// NewView opens a view and waits until it can be driven.
-func (p *Process) NewView(ctx context.Context, o ViewOptions) (*View, error) {
+// NewView opens a view in the profile and waits until it can be driven.
+func (pr *Profile) NewView(ctx context.Context, o ViewOptions) (*View, error) {
+	p := pr.p
 	v := &View{
-		p: p, h: o.Handler,
+		p: p, profile: pr, h: o.Handler,
 		opened: make(chan struct{}), done: make(chan struct{}),
 		calls: map[int64]chan cdpReply{},
 	}
@@ -151,7 +172,7 @@ func (p *Process) NewView(ctx context.Context, o ViewOptions) (*View, error) {
 	p.views[v.id] = v
 	p.mu.Unlock()
 
-	params := map[string]any{"width": o.Width, "height": o.Height}
+	params := map[string]any{"width": o.Width, "height": o.Height, "profile": pr.id}
 	if o.URL != "" {
 		params["url"] = o.URL
 	}
@@ -163,6 +184,9 @@ func (p *Process) NewView(ctx context.Context, o ViewOptions) (*View, error) {
 	}
 	if o.Textures {
 		params["textures"] = true
+	}
+	if o.Handler.Navigation != nil {
+		params["navigations"] = true
 	}
 	if err := p.call(ctx, v.id, "create", params); err != nil {
 		// A create that was only given up on may still succeed.
@@ -533,6 +557,13 @@ func (v *View) event(name string, params json.RawMessage) {
 	case "popup":
 		var p Popup
 		deliver(params, &p, func() { call(v.h.Popup, p) })
+	case "navigation":
+		v.askNavigation(params)
+	case "external":
+		var p ExternalLink
+		deliver(params, &p, func() { call(v.h.External, p) })
+	case "certificate_error":
+		v.askCertificate(params)
 	case "download":
 		v.askDownload(params)
 	case "download_updated":

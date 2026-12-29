@@ -27,8 +27,8 @@ type Options struct {
 	// App is the path of the helper: an application bundle on macOS, a directory
 	// elsewhere. See AppName.
 	App string
-	// DataDir holds the browser profile. One process may use it at a time.
-	// Empty keeps the profile in memory, and what Chromium must have on disk
+	// DataDir holds the browser profiles. One process may use it at a time.
+	// Empty keeps the default profile in memory, and what Chromium must have on disk
 	// in a temporary directory until the helper has exited.
 	DataDir string
 	// Extensions are the directories of unpacked extensions to load.
@@ -83,7 +83,7 @@ func environment() []string {
 }
 
 func (o Options) args() ([]string, error) {
-	var args []string
+	args := []string{"--disable-chrome-login-prompt"} // or CEF does not ask the helper for logins
 	for flag, v := range map[string]string{
 		"--ggcef-data-dir": o.DataDir, "--ggcef-log-file": o.LogFile,
 		"--ggcef-keychain-service": o.KeychainService, "--ggcef-keychain-account": o.KeychainAccount,
@@ -118,28 +118,25 @@ func (o Options) args() ([]string, error) {
 // Process is a running helper.
 type Process struct {
 	Info Info
+	// Default is the profile there always is, in Options.DataDir.
+	Default *Profile
 
 	temp string // removed once the helper has exited; may be empty
 	conn *link
 	cmd  *exec.Cmd
 	wmu  sync.Mutex
 
-	mu     sync.Mutex
-	views  map[uint32]*View
-	lastID uint32
-	calls  map[uint64]chan reply
-	callID uint64
-	ended  bool
+	mu          sync.Mutex
+	views       map[uint32]*View
+	lastID      uint32
+	profiles    map[string]*Profile // those open that have a name
+	lastProfile uint32
+	calls       map[uint64]chan reply
+	callID      uint64
+	ended       bool
 
-	extensions    bool
-	companionMu   sync.Mutex
-	companionView *View
-
-	tabsMu         sync.Mutex // serializes SetTabs; guards what follows
-	tabsScript     string
-	extensionViews []*extensionView
-	workers        map[string]string // DevTools target of a worker -> our session
-	workersOf      *View             // the companion the sessions are of
+	dataDir    string // absolute, or empty
+	extensions bool
 
 	done chan struct{} // closed when the helper has exited
 	err  error         // set before done closes
@@ -156,6 +153,20 @@ type reply struct{ err error }
 
 // Start runs the helper and waits until it can open views.
 func Start(ctx context.Context, o Options) (*Process, error) {
+	if o.DataDir != "" {
+		// CEF wants the directories of profiles to begin with this one's real path.
+		dir, err := filepath.Abs(o.DataDir)
+		if err == nil {
+			err = os.MkdirAll(dir, 0o700)
+		}
+		if err == nil {
+			dir, err = filepath.EvalSymlinks(dir)
+		}
+		if err != nil {
+			return nil, err
+		}
+		o.DataDir = dir
+	}
 	args, err := o.args()
 	if err != nil {
 		return nil, err
@@ -188,10 +199,11 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 		return nil, fmt.Errorf("ggcef: start helper: %w", err)
 	}
 	p := &Process{
-		temp: temp, conn: conn, cmd: cmd, extensions: len(o.Extensions) > 0,
-		views: map[uint32]*View{}, calls: map[uint64]chan reply{},
+		temp: temp, conn: conn, cmd: cmd, dataDir: o.DataDir, extensions: len(o.Extensions) > 0,
+		views: map[uint32]*View{}, profiles: map[string]*Profile{}, calls: map[uint64]chan reply{},
 		done: make(chan struct{}),
 	}
+	p.Default = &Profile{p: p}
 	ready := make(chan Info, 1)
 	go p.run(ready)
 	select {

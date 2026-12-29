@@ -56,7 +56,7 @@ func open(t *testing.T, body string) *window {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second) // as in the tests of ggcef
 		defer cancel()
 		if err := p.Close(ctx); err != nil {
 			t.Error(err)
@@ -67,7 +67,7 @@ func open(t *testing.T, body string) *window {
 		fmt.Fprint(w, "<!doctype html>"+body)
 	}))
 	t.Cleanup(s.Close)
-	v, err := New(ctx, p, ggcef.ViewOptions{URL: s.URL})
+	v, err := New(ctx, p.Default, ggcef.ViewOptions{URL: s.URL})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,7 @@ const (
 	headerLen       = 12
 	frameLen        = 40
 	maxBody         = 256 << 20
-	protocolVersion = 6
+	protocolVersion = 7
 )
 
 type kind uint8
