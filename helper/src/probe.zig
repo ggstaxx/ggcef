@@ -17,11 +17,14 @@ pub const Probe = struct {
     life: c.cef_life_span_handler_t = undefined,
     render: c.cef_render_handler_t = undefined,
     timeout: c.cef_task_t = undefined,
+    finish: c.cef_task_t = undefined,
     refs: ref.Count = .{},
 
     host: *Host,
     browser_host: [*c]c.cef_browser_host_t = null,
     answered: bool = false,
+    /// What a paint has shown, once one has.
+    works: ?bool = null,
 
     const size = 16;
     const patience_ms = 3000;
@@ -30,7 +33,7 @@ pub const Probe = struct {
     pub fn start(h: *Host) !*Probe {
         const p = try h.gpa.create(Probe);
         p.* = .{ .host = h };
-        inline for (.{ "client", "life", "render", "timeout" }) |f| ref.init(Probe, f, p);
+        inline for (.{ "client", "life", "render", "timeout", "finish" }) |f| ref.init(Probe, f, p);
         errdefer ref.release(&p.client);
         p.client.get_life_span_handler = getLife;
         p.client.get_render_handler = getRender;
@@ -40,6 +43,7 @@ pub const Probe = struct {
         p.render.on_paint = onPaint;
         p.render.on_accelerated_paint = onAcceleratedPaint;
         p.timeout.execute = onTimeout;
+        p.finish.execute = onFinish;
 
         var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
         info.size = @sizeOf(c.cef_window_info_t);
@@ -60,12 +64,25 @@ pub const Probe = struct {
         p.host.gpa.destroy(p);
     }
 
-    /// Ends the probe, if it has not ended yet.
+    /// Ends the probe, if it has not ended yet. Not for a paint call: closing the
+    /// browser frees what CEF makes that call from.
     pub fn answer(p: *Probe, works: bool) void {
         if (p.answered) return;
         p.answered = true;
         p.close();
         p.host.probed(works);
+    }
+
+    /// Ends the probe after the paint call this is in.
+    fn painted(p: *Probe, works: bool) void {
+        if (p.answered or p.works != null) return;
+        p.works = works;
+        _ = api.call("cef_post_task", .{ c.TID_UI, ref.retain(&p.finish) });
+    }
+
+    fn onFinish(self: [*c]c.cef_task_t) callconv(.c) void {
+        const p = ref.parent(Probe, "finish", self);
+        p.answer(p.works.?);
     }
 
     /// Closes the browser, or has onAfterCreated do so if CEF is still making it.
@@ -105,14 +122,14 @@ pub const Probe = struct {
     /// Chromium has no GPU.
     fn onPaint(self: [*c]c.cef_render_handler_t, b: Browser, _: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, _: ?*const anyopaque, _: c_int, _: c_int) callconv(.c) void {
         ref.release(b);
-        ref.parent(Probe, "render", self).answer(false);
+        ref.parent(Probe, "render", self).painted(false);
     }
 
     fn onAcceleratedPaint(self: [*c]c.cef_render_handler_t, b: Browser, _: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, info: [*c]const c.cef_accelerated_paint_info_t) callconv(.c) void {
         ref.release(b);
         const p = ref.parent(Probe, "render", self);
-        if (p.answered) return;
-        p.answer(if (p.copy(info)) true else |e| no: {
+        if (p.answered or p.works != null) return;
+        p.painted(if (p.copy(info)) true else |e| no: {
             std.debug.print("ggcef: no textures: {t}\n", .{e});
             break :no false;
         });
