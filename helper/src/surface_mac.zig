@@ -3,6 +3,7 @@ const std = @import("std");
 const objc = @import("objc.zig");
 const Id = objc.Id;
 
+const Kind = @import("surface.zig").Kind;
 const Port = @import("link_mac.zig").Handle;
 const c = @import("cef");
 
@@ -31,12 +32,12 @@ const mtl_bgra8 = 80; // MTLPixelFormatBGRA8Unorm
 const mtl_completed = 4; // MTLCommandBufferStatusCompleted
 
 /// A BGRA picture that other processes can be given.
-pub const Surface = struct {
+pub const Texture = struct {
     pub const kind = .iosurface;
     ref: Ref,
     texture: Id = null, // made when the GPU first copies into it
 
-    pub fn create(width: u32, height: u32) !Surface {
+    pub fn create(_: Kind, width: u32, height: u32) !Texture {
         const keys = [_]Id{ kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
         var values: [keys.len]Id = undefined;
         for ([_]u32{ width, height, 4, bgra_fourcc }, &values) |v, *n| n.* = CFNumberCreate(null, 3, &@bitCast(v)); // kCFNumberSInt32Type
@@ -46,24 +47,29 @@ pub const Surface = struct {
         return .{ .ref = IOSurfaceCreate(properties) orelse return error.NoSurface };
     }
 
-    pub fn destroy(s: Surface) void {
+    pub fn destroy(s: *Texture) void {
         objc.objc_release(s.texture);
         CFRelease(s.ref);
     }
 
     /// A send right that stands for the surface. The caller owns it.
-    pub fn share(s: Surface) !Port {
+    pub fn share(s: Texture) !Port {
         const p = IOSurfaceCreateMachPort(s.ref);
         return if (p == 0) error.NoPort else p;
     }
 
     /// The bytes from one row to the next, for a host that can not ask.
-    pub fn stride(_: Surface) u32 {
+    pub fn stride(_: Texture) u32 {
         return 0;
     }
 
+    /// Fills it from a picture of CEF's.
+    pub fn fill(s: *Texture, copier: *Copier, from: Painted, width: u32, height: u32) !void {
+        return copier.copy(from, s, width, height);
+    }
+
     /// Fills the surface, which is width × height, from packed pixels.
-    pub fn write(s: Surface, pixels: [*]const u8, width: usize, height: usize) !void {
+    pub fn write(s: Texture, pixels: [*]const u8, width: usize, height: usize) !void {
         if (IOSurfaceLock(s.ref, 0, null) != 0) return error.LockFailed;
         defer _ = IOSurfaceUnlock(s.ref, 0, null);
         const to = IOSurfaceGetBaseAddress(s.ref) orelse return error.LockFailed;
@@ -108,7 +114,7 @@ pub const Copier = struct {
     }
 
     /// Fills `to`, which is width × height. `from` has been read when this returns.
-    pub fn copy(q: Copier, from: Painted, to: *Surface, width: usize, height: usize) !void {
+    pub fn copy(q: Copier, from: Painted, to: *Texture, width: usize, height: usize) !void {
         const pool = objc.objc_autoreleasePoolPush();
         defer objc.objc_autoreleasePoolPop(pool);
         if (from.x + width > IOSurfaceGetWidth(from.ref) or from.y + height > IOSurfaceGetHeight(from.ref)) return error.BadSize;
@@ -133,13 +139,13 @@ test "a surface holds what is written, and the GPU copies a part of it" {
     var pixels: [w * h * 4]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(1);
     prng.random().bytes(&pixels);
-    const a = try Surface.create(w, h);
+    var a = try Texture.create(.iosurface, w, h);
     defer a.destroy();
     try a.write(&pixels, w, h);
 
     const copier = Copier.init() orelse return error.SkipZigTest;
     const x, const y, const pw, const ph = .{ 5, 3, 30, 17 };
-    var b = try Surface.create(pw, ph);
+    var b = try Texture.create(.iosurface, pw, ph);
     defer b.destroy();
     try copier.copy(.{ .ref = a.ref, .x = x, .y = y }, &b, pw, ph);
     try std.testing.expectError(error.BadSize, copier.copy(.{ .ref = a.ref, .x = x + 3, .y = y }, &b, pw, ph));

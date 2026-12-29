@@ -242,10 +242,14 @@ func TestAnExtensionRunsInAView(t *testing.T) {
 	if got.Tab == nil || got.Tab.ID != pageID {
 		t.Fatalf("the worker was told of tab %+v, not %d", got.Tab, pageID)
 	}
-	other, err := p.NewView(ctx, ViewOptions{URL: serve(t, `<title>other</title>`), Width: 400, Height: 300})
+	titles := make(chan string, 100)
+	other, err := p.NewView(ctx, ViewOptions{URL: serve(t, `<title>other</title>`), Width: 400, Height: 300, Handler: Handler{
+		Title: func(s string) { titles <- s },
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	receive(ctx, t, "title", titles, func(s string) bool { return s == "other" }) // the queries below look for it
 	otherID, err := other.TabID(ctx)
 	if err != nil {
 		t.Fatal(err)

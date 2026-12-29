@@ -2,6 +2,8 @@ package ggcef
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -118,4 +120,39 @@ func TestAnOpenSelectIsAFrameOfItsOwn(t *testing.T) {
 	})
 	_ = v.Key(KeyEvent{Type: KeyDown, WindowsKeyCode: 0x1b, Key: "Escape"})
 	receive(ctx, t, "end of the popup", hidden, func(bool) bool { return true })
+}
+
+// Whether there are textures depends on the computer: GGCEF_TEST_TEXTURES says
+// there have to be.
+func TestTexturesComeInMemoryOnceStopped(t *testing.T) {
+	ctx, p := startHelper(t, Options{})
+	frames := make(chan *Frame, 1000)
+	v, err := p.NewView(ctx, ViewOptions{
+		URL: serve(t, `<body style="background:#1080f0">`), Width: 101, Height: 57, Textures: true,
+		Handler: Handler{Frame: func(f *Frame) { frames <- f }},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := receive(ctx, t, "frame", frames, func(*Frame) bool { return true })
+	_, dmaBuf := f.DMABuf()
+	texture := f.D3DTexture() != 0 || dmaBuf || f.IOSurface() != 0
+	if err := f.ReadPixels(make([]byte, 101*57*4)); texture && f.IOSurface() == 0 && !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("a texture was read: %v", err)
+	}
+	f.Release()
+	if !texture {
+		if os.Getenv("GGCEF_TEST_TEXTURES") != "" {
+			t.Fatal("the frame is no texture")
+		}
+		t.Skip("there are none here")
+	}
+	if err := v.StopTextures(); err != nil {
+		t.Fatal(err)
+	}
+	receive(ctx, t, "blue frame in memory", frames, func(f *Frame) bool {
+		defer f.Release()
+		b := make([]byte, f.Width*f.Height*4)
+		return f.ReadPixels(b) == nil && [4]byte(b) == [4]byte{0xf0, 0x80, 0x10, 255}
+	})
 }

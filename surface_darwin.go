@@ -141,6 +141,10 @@ func (s surface) size() (width, height int) {
 
 func (s surface) ioSurface() uintptr { return uintptr(s) }
 
+func (s surface) d3dTexture() uintptr { return 0 }
+
+func (s surface) dmaBuf() (DMABuf, bool) { return DMABuf{}, false }
+
 // read gives f the pixels, which are there until it returns.
 func (s surface) read(f func(bgra []byte, stride int)) error {
 	const readOnly = 1

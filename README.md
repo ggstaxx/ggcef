@@ -56,11 +56,14 @@ macOS it is an IOSurface, which ggfx draws without a copy:
 img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.IOSurface(), Opaque: true}, f.Release)
 ```
 
+With `ViewOptions.Textures` it stays on the GPU on Windows and Linux too, as a
+`D3DTexture` or a `DMABuf`, and then can not be read. `webview` asks for that by
+itself where ggfx can draw them; see [the platforms](docs/platforms.md#frames-on-the-gpu).
+
 `GGCEF_BENCH=1 go test -run TestFrameRate -v` measures what frames cost.
 
 ### Not there yet
 
-- Frames shared on the GPU on Linux and Windows. Large ones cost more there.
 - JavaScript dialogs (`alert`, `confirm`, `prompt`) and permission prompts.
 - A folder given to a page has its structure for scripts, but not in a form that
   the page has Chromium submit.

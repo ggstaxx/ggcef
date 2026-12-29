@@ -51,7 +51,7 @@ func open(t *testing.T, body string) *window {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
-	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
+	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Stderr: os.Stderr, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +217,25 @@ func TestAPageIsShownAndTakesThePointer(t *testing.T) {
 	ggui.RunAction(ggui.SetTo(w.at, ggui.Rct(ggui.Pt(20, 30), ggui.Sz(400, 300))))
 	w.shows(200, 200, green)
 	w.becomes(`document.visibilityState`, `"visible"`)
+}
+
+// Whether it is so depends on the computer: GGCEF_TEST_TEXTURES says it has to be.
+func TestFramesAreDrawnWithoutACopy(t *testing.T) {
+	w := open(t, `<style>html{scrollbar-width:none}</style><body style="background:blue">text`)
+	w.shows(200, 200, blue)
+	if !w.view.shared.Load() {
+		if why := w.view.noTextures.Load(); os.Getenv("GGCEF_TEST_TEXTURES") != "" {
+			t.Fatalf("they come in memory: %v", why)
+		}
+		t.Skip("they are not here")
+	}
+	// Nor is anything lost when that has to end.
+	if err := w.view.StopTextures(); err != nil {
+		t.Fatal(err)
+	}
+	w.until("in memory", func() bool { return runtime.GOOS == "darwin" || !w.view.shared.Load() })
+	w.becomes(`(document.body.style.background = "green", 1)`, `1`)
+	w.shows(200, 200, green)
 }
 
 func TestScrolling(t *testing.T) {

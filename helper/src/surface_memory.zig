@@ -1,6 +1,5 @@
 //! Pictures in plain memory that the host maps too.
 const std = @import("std");
-const c = @import("cef");
 const link = @import("link.zig");
 const windows = @import("builtin").os.tag == .windows;
 
@@ -27,14 +26,12 @@ const linux = struct {
 };
 
 /// A BGRA picture that other processes can be given.
-pub const Surface = struct {
-    pub const kind = .memory;
-
+pub const Memory = struct {
     handle: link.Handle,
     pixels: []align(4096) u8,
     row: u32,
 
-    pub fn create(width: u32, height: u32) !Surface {
+    pub fn create(width: u32, height: u32) !Memory {
         const row = width * 4;
         const len = @as(usize, row) * height;
         if (windows) {
@@ -54,13 +51,13 @@ pub const Surface = struct {
         return .{ .handle = fd, .pixels = @as([*]align(4096) u8, @ptrCast(@alignCast(p)))[0..len], .row = row };
     }
 
-    pub fn destroy(s: Surface) void {
+    pub fn destroy(s: Memory) void {
         if (windows) _ = win.UnmapViewOfFile(s.pixels.ptr) else _ = std.c.munmap(s.pixels.ptr, s.pixels.len);
         link.release(s.handle);
     }
 
     /// A handle of its own that stands for the surface. The caller owns it.
-    pub fn share(s: Surface) !link.Handle {
+    pub fn share(s: Memory) !link.Handle {
         if (windows) {
             var h: usize = 0;
             if (win.DuplicateHandle(win.this_process, s.handle, win.this_process, &h, win.map_read, 0, 0) == 0) return error.NoHandle;
@@ -70,29 +67,13 @@ pub const Surface = struct {
         return if (fd < 0) error.NoHandle else fd;
     }
 
-    pub fn stride(s: Surface) u32 {
+    pub fn stride(s: Memory) u32 {
         return s.row;
     }
 
     /// Fills the surface, which is width × height, from packed pixels.
-    pub fn write(s: Surface, pixels: [*]const u8, width: usize, height: usize) !void {
+    pub fn write(s: Memory, pixels: [*]const u8, width: usize, height: usize) !void {
         @memcpy(s.pixels, pixels[0 .. width * height * 4]);
-    }
-};
-
-pub const Painted = struct {
-    pub fn of(_: *const c.cef_accelerated_paint_info_t) Painted {
-        return .{};
-    }
-};
-
-/// There is none: CEF paints in memory.
-pub const Copier = struct {
-    pub fn init() ?Copier {
-        return null;
-    }
-    pub fn copy(_: Copier, _: Painted, _: *Surface, _: usize, _: usize) !void {
-        return error.NoGpu;
     }
 };
 
@@ -101,7 +82,7 @@ test "what is written is in the memory shared" {
     var pixels: [w * h * 4]u8 = undefined;
     var prng: std.Random.DefaultPrng = .init(1);
     prng.random().bytes(&pixels);
-    const s = try Surface.create(w, h);
+    const s = try Memory.create(w, h);
     defer s.destroy();
     try s.write(&pixels, w, h);
     const shared = try s.share();

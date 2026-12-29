@@ -15,6 +15,7 @@ const names = .{
     "cef_run_message_loop",
     "cef_quit_message_loop",
     "cef_post_task",
+    "cef_post_delayed_task",
     "cef_currently_on",
     "cef_browser_host_create_browser",
     "cef_string_utf8_to_utf16",

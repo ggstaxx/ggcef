@@ -3,11 +3,15 @@ package webview
 
 import (
 	"context"
+	"errors"
 	"math"
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ggstaxx/ggcef"
 	"github.com/ironpark/ggfx"
+	"github.com/ironpark/ggfx/host"
 	"github.com/ironpark/ggui"
 )
 
@@ -18,6 +22,8 @@ type View struct {
 	app ggcef.Handler // the application's own
 
 	page, popup *ggui.TextureViewController
+	shared      atomic.Bool           // whether the last frame was drawn without a copy
+	noTextures  atomic.Pointer[error] // why frames are to come in memory, if they are
 
 	// The UI goroutine's.
 	cursor  *ggui.StateValue[ggui.CursorShape]
@@ -75,6 +81,7 @@ func New(ctx context.Context, p *ggcef.Process, o ggcef.ViewOptions) (*View, err
 	if o.Handler.ContextMenu == nil {
 		o.Handler.ContextMenu = func(m *ggcef.ContextMenu) { v.ShowMenu(m, v.MenuItems(m)) }
 	}
+	o.Textures = takesTextures()
 	view, err := p.NewView(ctx, o)
 	if err != nil {
 		v.page.Close()
@@ -118,7 +125,7 @@ func (v *View) frame(f *ggcef.Frame) {
 	if f.Element == ggcef.ElementPopup {
 		to = v.popup
 	}
-	show(to, f)
+	v.show(to, f)
 	if f.Element == ggcef.ElementPopup {
 		v.mu.Lock()
 		v.now.popupAt = ggui.Rct(ggui.Pt(float64(f.X), float64(f.Y)),
@@ -129,18 +136,49 @@ func (v *View) frame(f *ggcef.Frame) {
 }
 
 // show gives f to where it is shown, and has it released once it is not.
-func show(to *ggui.TextureViewController, f *ggcef.Frame) {
-	if s := f.IOSurface(); s != 0 {
-		if img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: s, Opaque: true}, f.Release); err == nil {
-			to.Show(img, nil)
-			return
+func (v *View) show(to *ggui.TextureViewController, f *ggcef.Frame) {
+	img, err := texture(f)
+	v.shared.Store(err == nil)
+	if err == nil {
+		to.Show(img, nil)
+		return
+	}
+	defer f.Release()
+	rgba, unread := f.RGBA()
+	if unread != nil {
+		// The renderer has another GPU, or can not take the like from another
+		// process. The picture comes again in memory.
+		if v.noTextures.CompareAndSwap(nil, &err) {
+			_ = v.StopTextures()
 		}
-		// The renderer can not share it.
+		return
 	}
-	if rgba, err := f.RGBA(); err == nil {
-		to.ShowPixels(rgba)
+	to.ShowPixels(rgba)
+}
+
+// texture is f as the renderer can draw it without a copy.
+func texture(f *ggcef.Frame) (*ggfx.Image, error) {
+	if s := f.IOSurface(); s != 0 {
+		return ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: s, Opaque: true}, f.Release)
 	}
-	f.Release()
+	if t := f.D3DTexture(); t != 0 {
+		return ggfx.NewExternalD3DTextureImage(ggfx.D3DSharedTextureDesc{Handle: t}, f.Release)
+	}
+	if b, ok := f.DMABuf(); ok {
+		const xrgb8888, linear = 'X' | 'R'<<8 | '2'<<16 | '4'<<24, 0
+		return ggfx.NewExternalDMABufImage(ggfx.DMABufDesc{
+			Width: f.Width, Height: f.Height, FourCC: xrgb8888,
+			Planes: []ggfx.DMABufPlane{{FD: b.FD, Stride: uint32(b.Stride), Modifier: linear}},
+		}, f.Release)
+	}
+	return nil, errors.ErrUnsupported
+}
+
+// takesTextures is whether the renderer may take textures of the helper's. On
+// Linux only that of Vulkan does, which says so once there is a window; elsewhere
+// the first frame tells.
+func takesTextures() bool {
+	return runtime.GOOS != "linux" || host.QueryVulkanDRMInfo().Available
 }
 
 func (v *View) loadingChanged(l ggcef.Loading) {

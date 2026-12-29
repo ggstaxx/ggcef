@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
         .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu },
         .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu },
     } });
-    // Not Debug, in which Zig 0.17.1's own stack traces fail on arm64 Linux.
+    // Not Debug: the helper copies every frame that comes in memory.
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "safe by default") orelse .safe;
     const os = target.result.os.tag;
 
@@ -36,7 +36,28 @@ pub fn build(b: *std.Build) void {
     });
     translated.addIncludePath(cef_dir);
     if (os == .macos) translated.addIncludePath(b.path("helper/include"));
-    const p: Parts = .{ .b = b, .target = target, .optimize = optimize, .cef = translated.createModule(), .cef_dir = cef_dir };
+    // What the helper shares pictures on the GPU with.
+    const gpu: ?*std.Build.Step.TranslateC = switch (os) {
+        .windows => b.addTranslateC(.{
+            .root_source_file = b.path("helper/src/d3d.h"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+        .linux => vulkan: {
+            const headers = b.lazyDependency("vulkan_headers", .{}) orelse return; // once it is fetched
+            const t = b.addTranslateC(.{
+                .root_source_file = headers.path("include/vulkan/vulkan_core.h"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            });
+            t.addIncludePath(headers.path("include"));
+            break :vulkan t;
+        },
+        else => null,
+    };
+    const p: Parts = .{ .b = b, .target = target, .optimize = optimize, .cef = translated.createModule(), .gpu = if (gpu) |g| g.createModule() else null, .cef_dir = cef_dir };
 
     switch (os) {
         .macos => p.macos(),
@@ -63,16 +84,19 @@ const Parts = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     cef: *std.Build.Module,
+    gpu: ?*std.Build.Module,
     cef_dir: std.Build.LazyPath,
 
     fn module(p: Parts, root: []const u8) *std.Build.Module {
-        return p.b.createModule(.{
+        const m = p.b.createModule(.{
             .root_source_file = p.b.path(root),
             .target = p.target,
             .optimize = p.optimize,
             .link_libc = true,
             .imports = &.{.{ .name = "cef", .module = p.cef }},
         });
+        if (p.gpu) |g| m.addImport(if (p.target.result.os.tag == .windows) "d3d" else "vulkan", g);
+        return m;
     }
 
     fn macos(p: Parts) void {

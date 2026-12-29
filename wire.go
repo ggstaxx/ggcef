@@ -13,7 +13,7 @@ const (
 	headerLen       = 12
 	frameLen        = 40
 	maxBody         = 256 << 20
-	protocolVersion = 5
+	protocolVersion = 6
 )
 
 type kind uint8
@@ -72,6 +72,8 @@ type surfaceKind uint32
 const (
 	surfaceIOSurface surfaceKind = 1
 	surfaceMemory    surfaceKind = 2
+	surfaceD3D       surfaceKind = 3
+	surfaceDMABuf    surfaceKind = 4
 )
 
 // frameHeader is the body of a frame message. A handle of the surface goes with it.
@@ -81,7 +83,7 @@ type frameHeader struct {
 	width, height int
 	x, y          int
 	kind          surfaceKind
-	stride        int    // of memory
+	stride        int    // of memory and of a dmabuf
 	handle        uint64 // on Windows
 }
 

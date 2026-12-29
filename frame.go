@@ -6,8 +6,8 @@ import (
 	"sync"
 )
 
-// Frame is a painted view or popup, in memory shared with the helper. Its
-// picture is BGRA with premultiplied alpha.
+// Frame is a painted view or popup, in memory shared with the helper or, with
+// ViewOptions.Textures, on the GPU. Its picture is BGRA with premultiplied alpha.
 type Frame struct {
 	Element       Element
 	Width, Height int // in physical pixels
@@ -24,8 +24,25 @@ type Frame struct {
 // Release.
 func (f *Frame) IOSurface() uintptr { return f.surface.ioSurface() }
 
+// D3DTexture is the picture as the NT handle of a shared Direct3D texture, and 0
+// if it is not one. The GPU has finished writing it. It is valid, and its picture
+// does not change, until Release, which closes the handle.
+func (f *Frame) D3DTexture() uintptr { return f.surface.d3dTexture() }
+
+// DMABuf is a picture in one linear plane, from the buffer's beginning.
+type DMABuf struct {
+	FD     int
+	Stride int
+}
+
+// DMABuf is the picture as a DMA-BUF of Linux, if it is one. The GPU has finished
+// writing it. It is valid, and its picture does not change, until Release, which
+// closes the descriptor.
+func (f *Frame) DMABuf() (DMABuf, bool) { return f.surface.dmaBuf() }
+
 // ReadPixels copies the picture to dst as BGRA rows without padding. dst must
-// hold Width*Height*4 bytes.
+// hold Width*Height*4 bytes. A Direct3D texture or a DMA-BUF can not be read:
+// that is errors.ErrUnsupported.
 func (f *Frame) ReadPixels(dst []byte) error {
 	row := f.Width * 4
 	dst = dst[:row*f.Height]
@@ -40,7 +57,7 @@ func (f *Frame) ReadPixels(dst []byte) error {
 	})
 }
 
-// RGBA is a copy of the picture.
+// RGBA is a copy of the picture. See ReadPixels.
 func (f *Frame) RGBA() (*image.RGBA, error) {
 	img := image.NewRGBA(image.Rect(0, 0, f.Width, f.Height))
 	err := f.surface.read(func(bgra []byte, stride int) {

@@ -1,4 +1,4 @@
-# Helper protocol, version 5
+# Helper protocol, version 6
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way
@@ -7,8 +7,8 @@ a picture's handle goes along with a frame message:
 | | connection | handle of a picture |
 |---|---|---|
 | macOS | a stream socket, its descriptor in `GGCEF_FD` | the Mach port of an IOSurface, sent to a port the host has registered under the unguessable name in `GGCEF_PORT` |
-| Linux | a stream socket, its descriptor in `GGCEF_FD` | a memfd, sent over the socket (`SCM_RIGHTS`) with the first bytes of the message |
-| Windows | two pipes, the handles to read and to write in `GGCEF_PIPES` as `r,w` | a file mapping, its value in the helper written in the message |
+| Linux | a stream socket, its descriptor in `GGCEF_FD` | a memfd or a DMA-BUF, sent over the socket (`SCM_RIGHTS`) with the first bytes of the message |
+| Windows | two pipes, the handles to read and to write in `GGCEF_PIPES` as `r,w` | a file mapping or a shared texture, its value in the helper written in the message |
 
 Each message is a 12-byte header and a body. Integers are little-endian.
 
@@ -35,8 +35,8 @@ the declarations of `View.Commands` in `helper/src/view.zig`, plus `create` and
 | 4–7 | element: 0 view, 1 popup |
 | 8–15 | width, height |
 | 16–23 | the popup's x and y, signed |
-| 24–27 | kind: 1 IOSurface, 2 memory |
-| 28–31 | bytes in a row, of memory |
+| 24–27 | kind: 1 IOSurface, 2 memory, 3 Direct3D texture, 4 DMA-BUF |
+| 28–31 | bytes in a row, of memory and of a DMA-BUF |
 | 32–39 | the handle, on Windows; otherwise zero |
 
 The picture is BGRA and of that size. There is one handle for each frame message,
@@ -50,8 +50,20 @@ may hold three of an element at a time. The helper keeps painting in a fourth
 meanwhile, and sends that when one is released: the host gets the latest picture
 and never a queue of old ones.
 
-CEF takes its own surface back when its paint call returns, so on macOS the helper
-copies it, once, on the GPU. Without a GPU, and on Linux and Windows, CEF paints in
-memory and the helper copies that to the surface.
+CEF takes its own surface back when its paint call returns, so the helper copies it,
+once, on the GPU, and sends the picture when the GPU has finished. Without a GPU, CEF
+paints in memory and the helper copies that to the surface.
+
+On macOS this is always so. On Linux and Windows a texture is of no use to a host
+that can not draw it, so these get memory unless `create` has `"textures": true`.
+Then a frame is a texture if the helper has a GPU for it:
+
+- on Windows a `B8G8R8A8` texture of Direct3D 11 with an NT handle and no keyed
+  mutex, on the GPU that Chromium uses;
+- on Linux one plane of `XR24` from the beginning of a DMA-BUF, with the modifier
+  `LINEAR`.
+
+`stop_textures` has the view's frames come in memory from then on, the present one
+again too. What the host was sent before stays its own until it releases it.
 
 **CDP** bodies are Chrome DevTools Protocol messages, passed on unread.

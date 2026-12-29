@@ -86,6 +86,9 @@ func (l *link) surface(_ *os.Process, h frameHeader) (surface, error) {
 	}
 	fd := l.fds[0]
 	l.fds = l.fds[1:]
+	if h.kind == surfaceDMABuf {
+		return surface{stride: h.stride, handle: uintptr(fd)}, nil
+	}
 	defer unix.Close(fd) // the mapping stays
 	size, ok := h.memorySize()
 	if !ok {
@@ -101,7 +104,19 @@ func (l *link) surface(_ *os.Process, h frameHeader) (surface, error) {
 	if err != nil {
 		return surface{}, os.NewSyscallError("mmap", err)
 	}
-	return surface{b, h.stride}, nil
+	return surface{bgra: b, stride: h.stride}, nil
 }
 
-func (s surface) release() { _ = unix.Munmap(s.bgra) }
+func (s surface) release() {
+	if s.bgra == nil {
+		_ = unix.Close(int(s.handle))
+		return
+	}
+	_ = unix.Munmap(s.bgra)
+}
+
+func (s surface) d3dTexture() uintptr { return 0 }
+
+func (s surface) dmaBuf() (DMABuf, bool) {
+	return DMABuf{FD: int(s.handle), Stride: s.stride}, s.bgra == nil
+}

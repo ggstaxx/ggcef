@@ -5,12 +5,13 @@ const ref = @import("ref.zig");
 const wire = @import("wire.zig");
 const link = @import("link.zig");
 const thread = @import("thread.zig");
-const Copier = @import("surface.zig").Copier;
+const surface = @import("surface.zig");
+const Probe = @import("probe.zig").Probe;
 const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const c = api.c;
 
-pub const protocol_version = 5;
+pub const protocol_version = 6;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,
@@ -18,15 +19,26 @@ pub const Host = struct {
     /// UI thread only. A view is here from its creation until CEF closed it.
     views: std.AutoHashMapUnmanaged(u32, *View) = .empty,
     closing: bool = false,
-    /// Null without a GPU, where CEF paints in memory.
-    copier: ?Copier,
+    copier: ?surface.Copier = null,
+    /// Whether CEF's textures can be copied to those the host is given.
+    textures: enum { unknown, work, fail } = .unknown,
+    probe: ?*Probe = null,
+    /// Requests that wait for the probe.
+    waiting: std.ArrayList(Socket.Incoming) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, l: link.Link) Host {
-        return .{ .gpa = gpa, .socket = .{ .link = l, .gpa = gpa }, .copier = .init() };
+        return .{
+            .gpa = gpa,
+            .socket = .{ .link = l, .gpa = gpa },
+        };
     }
 
     /// Runs once CEF can make browsers.
     pub fn start(h: *Host) void {
+        if (surface.in_memory == surface.on_gpu) { // there is nothing to choose
+            h.copier = .init();
+            h.textures = if (h.copier != null) .work else .fail;
+        }
         h.event(0, "ready", .{
             .protocol = protocol_version,
             .cef = c.CEF_VERSION,
@@ -74,7 +86,7 @@ pub const Host = struct {
     }
 
     fn quitWhenEmpty(h: *Host) void {
-        if (h.closing and h.views.count() == 0) api.call("cef_quit_message_loop", .{});
+        if (h.closing and h.views.count() == 0 and h.probe == null) api.call("cef_quit_message_loop", .{});
     }
 
     fn shutdown(h: *Host) void {
@@ -82,6 +94,32 @@ pub const Host = struct {
         h.closing = true;
         var it = h.views.valueIterator();
         while (it.next()) |v| v.*.close();
+        if (h.probe) |p| p.answer(false);
+        h.quitWhenEmpty();
+    }
+
+    /// Has the request made again once `textures` is known.
+    fn probeFirst(h: *Host, view: u32, body: []const u8) !void {
+        const again = try h.gpa.dupe(u8, body);
+        errdefer h.gpa.free(again);
+        try h.waiting.append(h.gpa, .{ .header = .{ .len = @intCast(body.len), .kind = .control, .view = view }, .body = again });
+        errdefer _ = h.waiting.pop();
+        if (h.probe != null) return;
+        h.copier = .init();
+        if (h.copier == null) return h.probed(false);
+        h.probe = try Probe.start(h);
+    }
+
+    pub fn probed(h: *Host, works: bool) void {
+        h.textures = if (works) .work else .fail;
+        var requests = h.waiting;
+        h.waiting = .empty;
+        defer requests.deinit(h.gpa);
+        for (requests.items) |m| h.receive(m);
+    }
+
+    pub fn probeClosed(h: *Host) void {
+        h.probe = null;
         h.quitWhenEmpty();
     }
 
@@ -103,7 +141,10 @@ pub const Host = struct {
         const req = std.json.parseFromSliceLeaky(Request, arena.allocator(), body, .{ .ignore_unknown_fields = true }) catch {
             return h.event(view, "protocol_error", .{ .message = "malformed request" });
         };
-        const result = h.dispatch(arena.allocator(), view, req);
+        const result = h.dispatch(arena.allocator(), view, req) catch |e| switch (e) {
+            error.NotProbed => if (h.probeFirst(view, body)) return else |failed| failed,
+            else => e,
+        };
         if (req.id == 0) {
             result catch |e| h.event(view, "protocol_error", .{ .method = req.method, .message = @errorName(e) });
         } else if (result) |_| {
@@ -118,7 +159,9 @@ pub const Host = struct {
         if (std.mem.eql(u8, req.method, "create")) {
             if (h.closing) return error.ShuttingDown;
             if (id == 0 or h.views.contains(id)) return error.BadViewId;
-            const v = try View.create(h, id, try parseParams(View.Create, arena, req.params));
+            const params = try parseParams(View.Create, arena, req.params);
+            if (params.textures and h.textures == .unknown) return error.NotProbed;
+            const v = try View.create(h, id, params);
             try h.views.put(h.gpa, id, v);
             v.open() catch |e| {
                 _ = h.views.remove(id);

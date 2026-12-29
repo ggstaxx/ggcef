@@ -13,6 +13,24 @@ only be made on macOS, where it is signed.
 What is installed has to stay together: `ggcef.app` on macOS, elsewhere the
 directory `ggcef`.
 
+## Frames on the GPU
+
+| | the helper needs | ggfx, for `webview`, needs |
+|---|---|---|
+| macOS | | |
+| Windows | Direct3D 11.4 | the same GPU as the helper |
+| Linux | Vulkan 1.1 with `VK_EXT_image_drm_format_modifier` | its Vulkan driver, `-tags ggfxzig`, and a window before `webview.New` |
+
+Without these, or without a GPU, frames go through memory, which costs more the
+larger they are.
+
+The first view that wants textures has the helper try them with a page nobody
+sees. Where Chromium has a GPU but can share nothing from it, that takes three
+seconds before frames go through memory.
+
+The tests have them made in software: on Windows by WARP, as in
+`.github/workflows/test.yml`, and on Linux by `scripts/test-textures-linux.sh`.
+
 ## macOS
 
 The Metal of a virtual Mac may lack what Chromium needs, which then ends after its

@@ -23,8 +23,8 @@ pub const FrameHeader = extern struct {
     /// Where a popup (an open <select>) is, in the view's logical pixels.
     x: i32,
     y: i32,
-    kind: surface.Kind = Surface.kind,
-    stride: u32,
+    kind: surface.Kind,
+    stride: u32 = 0,
     /// The handle itself, on Windows.
     handle: u64 = 0,
 };
@@ -42,10 +42,10 @@ const Element = struct {
     /// Made as they are needed: a host that lets go in time needs only two.
     pictures: [4]?Picture = @splat(null),
 
-    /// A picture of the size to paint in.
-    fn take(e: *Element, id: *u32, width: u32, height: u32) !*Picture {
+    /// A picture of the kind and size to paint in.
+    fn take(e: *Element, id: *u32, kind: surface.Kind, width: u32, height: u32) !*Picture {
         for (&e.pictures) |*slot| if (slot.*) |p| {
-            if (p.state != .sent and (p.head.width != width or p.head.height != height)) drop(slot);
+            if (p.state != .sent and (p.head.kind != kind or p.head.width != width or p.head.height != height)) drop(slot);
         };
         var empty: ?*?Picture = null;
         var free: ?*Picture = null;
@@ -59,10 +59,9 @@ const Element = struct {
         if (free) |p| return p;
         const slot = empty.?;
         id.* += 1;
-        const s: Surface = try .create(width, height);
         slot.* = .{
-            .surface = s,
-            .head = .{ .surface = id.*, .element = 0, .width = width, .height = height, .x = 0, .y = 0, .stride = s.stride() },
+            .surface = try .create(kind, width, height),
+            .head = .{ .surface = id.*, .element = 0, .width = width, .height = height, .x = 0, .y = 0, .kind = kind },
         };
         return &slot.*.?;
     }
@@ -109,6 +108,8 @@ pub const View = struct {
     url: []const u8,
     size: Size,
     fps: c_int,
+    /// Whether the host draws pictures with the GPU, and does not read them.
+    textures: bool,
     browser: Browser = null,
     browser_host: [*c]c.cef_browser_host_t = null,
     observing: [*c]c.cef_registration_t = null,
@@ -120,7 +121,7 @@ pub const View = struct {
     wheel: Wheel = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
-    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60 };
+    pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false };
 
     pub fn create(h: *Host, id: u32, p: Create) !*View {
         const size: Size = .{ .width = p.width, .height = p.height, .scale = p.scale };
@@ -128,7 +129,7 @@ pub const View = struct {
         const url = try h.gpa.dupe(u8, p.url);
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
-        v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps };
+        v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps, .textures = p.textures };
         inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
@@ -164,7 +165,7 @@ pub const View = struct {
         var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
         info.size = @sizeOf(c.cef_window_info_t);
         info.windowless_rendering_enabled = 1;
-        info.shared_texture_enabled = @intFromBool(v.host.copier != null);
+        info.shared_texture_enabled = @intFromBool((v.textures or surface.in_memory == surface.on_gpu) and v.host.textures == .work);
         info.runtime_style = c.CEF_RUNTIME_STYLE_ALLOY;
         var settings: c.cef_browser_settings_t = std.mem.zeroes(c.cef_browser_settings_t);
         settings.size = @sizeOf(c.cef_browser_settings_t);
@@ -244,6 +245,12 @@ pub const View = struct {
         pub fn set_focus(v: *View, p: struct { focus: bool }) !void {
             _ = try ready(v);
             v.browser_host.*.set_focus.?(v.browser_host, @intFromBool(p.focus));
+        }
+        /// The host's GPU can not use the textures after all.
+        pub fn stop_textures(v: *View, _: None) !void {
+            _ = try ready(v);
+            v.textures = false;
+            for ([_]c.cef_paint_element_type_t{ c.PET_VIEW, c.PET_POPUP }) |k| v.browser_host.*.invalidate.?(v.browser_host, k);
         }
         /// The host no longer reads the surface of a frame.
         pub fn release_surface(v: *View, p: struct { surface: u32 }) !void {
@@ -540,17 +547,39 @@ pub const View = struct {
     fn paint(v: *View, kind: c.cef_paint_element_type_t, width: u32, height: u32, source: Source) !void {
         const popup = kind == c.PET_POPUP;
         const e = &v.elements[@intFromBool(popup)];
-        const p = try e.take(&v.last_surface, width, height);
-        p.state = .free; // what waited is lost if this fails halfway
-        switch (source) {
-            .memory => |pixels| try p.surface.write(pixels, width, height),
-            .surface => |s| try v.host.copier.?.copy(s, &p.surface, width, height),
-        }
+        const p = switch (source) {
+            .memory => |pixels| p: {
+                const p = try v.blank(e, surface.in_memory, width, height);
+                try p.surface.write(pixels, width, height);
+                break :p p;
+            },
+            .surface => |s| p: {
+                if (v.textures) {
+                    if (v.filled(e, surface.on_gpu, s, width, height)) |p| break :p p else |err| paintFailed(err);
+                    v.textures = false; // the GPU has none to give, but may still be read
+                }
+                break :p try v.filled(e, surface.in_memory, s, width, height);
+            },
+        };
+        p.head.stride = p.surface.stride();
         p.head.element = @intFromBool(popup);
         p.head.x = if (popup) v.popup.x else 0;
         p.head.y = if (popup) v.popup.y else 0;
         p.state = .waiting;
         v.sendWaiting(e);
+    }
+
+    /// A picture to paint in. What waited is lost if that fails halfway.
+    fn blank(v: *View, e: *Element, kind: surface.Kind, width: u32, height: u32) !*Element.Picture {
+        const p = try e.take(&v.last_surface, kind, width, height);
+        p.state = .free;
+        return p;
+    }
+
+    fn filled(v: *View, e: *Element, kind: surface.Kind, from: surface.Painted, width: u32, height: u32) !*Element.Picture {
+        const p = try v.blank(e, kind, width, height);
+        try p.surface.fill(&v.host.copier.?, from, width, height);
+        return p;
     }
 
     fn sendWaiting(v: *View, e: *Element) void {

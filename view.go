@@ -13,7 +13,11 @@ type ViewOptions struct {
 	Width, Height int     // in logical pixels
 	Scale         float64 // physical pixels per logical one; 0 is 1
 	FPS           int     // the most frames per second; 0 is 60
-	Handler       Handler
+	// Textures has frames stay on the GPU where the helper can, for a host that
+	// draws them with it. On Linux and Windows their pixels can not be read then;
+	// a frame may still come in memory. See StopTextures.
+	Textures bool
+	Handler  Handler
 }
 
 // Handler receives what happens in a view. Its functions run one at a time on
@@ -157,6 +161,9 @@ func (p *Process) NewView(ctx context.Context, o ViewOptions) (*View, error) {
 	if o.FPS != 0 {
 		params["fps"] = o.FPS
 	}
+	if o.Textures {
+		params["textures"] = true
+	}
 	if err := p.call(ctx, v.id, "create", params); err != nil {
 		// A create that was only given up on may still succeed.
 		if ctx.Err() != nil {
@@ -194,6 +201,11 @@ func (v *View) LoadURL(url string) error { return v.post("load_url", map[string]
 func (v *View) Back() error              { return v.post("back", nil) }
 func (v *View) Forward() error           { return v.post("forward", nil) }
 func (v *View) Stop() error              { return v.post("stop", nil) }
+
+// StopTextures has the view give its frames in memory from now on, the present
+// one again too. It is for a host whose GPU can not use the textures after all.
+func (v *View) StopTextures() error { return v.post("stop_textures", nil) }
+
 func (v *View) Reload(ignoreCache bool) error {
 	return v.post("reload", map[string]any{"ignore_cache": ignoreCache})
 }

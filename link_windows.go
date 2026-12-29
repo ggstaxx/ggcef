@@ -63,13 +63,13 @@ func (l *link) close() { _ = l.Close() }
 // in the helper, which is closed there.
 func (l *link) surface(helper *os.Process, h frameHeader) (surface, error) {
 	size, ok := h.memorySize()
-	if !ok || h.handle == 0 {
+	if !ok && h.kind != surfaceD3D || h.handle == 0 {
 		return surface{}, badSurface(h)
 	}
-	var mapping windows.Handle
+	var mine windows.Handle
 	var err error
 	if e := helper.WithHandle(func(process uintptr) {
-		err = windows.DuplicateHandle(windows.Handle(process), windows.Handle(h.handle), windows.CurrentProcess(), &mapping,
+		err = windows.DuplicateHandle(windows.Handle(process), windows.Handle(h.handle), windows.CurrentProcess(), &mine,
 			0, false, windows.DUPLICATE_SAME_ACCESS|windows.DUPLICATE_CLOSE_SOURCE)
 	}); e != nil {
 		return surface{}, e
@@ -77,15 +77,26 @@ func (l *link) surface(helper *os.Process, h frameHeader) (surface, error) {
 	if err != nil {
 		return surface{}, os.NewSyscallError("DuplicateHandle", err)
 	}
-	defer windows.CloseHandle(mapping) // the view stays
+	if h.kind == surfaceD3D {
+		return surface{handle: uintptr(mine)}, nil
+	}
+	defer windows.CloseHandle(mine) // the view stays
 	// It fails for a section smaller than this.
-	at, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_READ, 0, 0, uintptr(size))
+	at, err := windows.MapViewOfFile(mine, windows.FILE_MAP_READ, 0, 0, uintptr(size))
 	if err != nil {
 		return surface{}, os.NewSyscallError("MapViewOfFile", err)
 	}
-	return surface{unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&at))), size), h.stride}, nil
+	return surface{bgra: unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&at))), size), stride: h.stride}, nil
 }
 
 func (s surface) release() {
+	if s.bgra == nil {
+		_ = windows.CloseHandle(windows.Handle(s.handle))
+		return
+	}
 	_ = windows.UnmapViewOfFile(uintptr(unsafe.Pointer(unsafe.SliceData(s.bgra))))
 }
+
+func (s surface) d3dTexture() uintptr { return s.handle }
+
+func (s surface) dmaBuf() (DMABuf, bool) { return DMABuf{}, false }
