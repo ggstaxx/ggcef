@@ -10,13 +10,21 @@ import (
 
 	"github.com/ggstaxx/ggcef"
 	"github.com/ironpark/ggui"
+	"github.com/ironpark/ggui/ui"
+	"github.com/ironpark/ggui/widget"
 )
 
 // node is the widget mounted. All of it is the UI goroutine's.
 type node struct {
 	v           *View
+	host        ggui.Host // the window, if any
 	page, popup ggui.ChildSlot
 	rect        ggui.Rect
+
+	menu      *ui.ContextMenuWidget
+	menuSlot  ggui.ChildSlot
+	menuItems []ggui.MenuItem // what the menu is opened with
+	inMenu    bool            // the menu has the focus in place of the page, which is not told
 
 	at      ggui.Point // the pointer, in the view
 	inside  bool
@@ -39,7 +47,7 @@ type node struct {
 
 func newNode(m *ggui.Mount, v *View) *node {
 	n := &node{
-		v: v, page: m.Slot(ggui.TextureView(v.page)), popup: m.Slot(ggui.TextureView(v.popup)),
+		v: v, host: ggui.CurrentHost(), page: m.Slot(ggui.TextureView(v.page)), popup: m.Slot(ggui.TextureView(v.popup)),
 		held: map[string]ggcef.KeyEvent{},
 	}
 	n.ime = ggui.NewIME(ggui.IMEHandler{
@@ -50,6 +58,8 @@ func newNode(m *ggui.Mount, v *View) *node {
 		Replace:     n.replace,
 		End:         func() {},
 	})
+	n.menu = ui.NativeContextMenuAt(widget.Column(), func(ggui.Point) []ggui.MenuItem { return n.menuItems })
+	n.menuSlot = m.Slot(n.menu)
 	v.mu.Lock()
 	v.node, v.port = n, m.Port()
 	v.mu.Unlock()
@@ -72,6 +82,10 @@ func (n *node) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 		lc.Measure(n.popup, ggui.Tight(r.Size))
 		lc.Place(n.popup, r.Origin)
 	}
+	if lc.Get(n.v.menuOn) {
+		lc.Measure(n.menuSlot, ggui.Tight(ggui.Size{}))
+		lc.Place(n.menuSlot, ggui.Pt(0, 0))
+	}
 	return size
 }
 
@@ -84,6 +98,34 @@ func (n *node) Paint(pc *ggui.Paint) {
 	pc.Child(n.page)
 	if !pc.Get(n.v.popupAt).Empty() {
 		pc.Child(n.popup)
+	}
+	if pc.Get(n.v.menuOn) {
+		pc.Child(n.menuSlot)
+	}
+}
+
+// showMenu opens the menu where the page was asked for it.
+func (n *node) showMenu(u ggui.UI, m *ggcef.ContextMenu, items []ggui.MenuItem) {
+	n.menuItems = items
+	closed := func(u ggui.UI) {
+		u.Set(n.v.menuOn, false)
+		_ = m.Cancel() // unless an item has answered
+		if n.inMenu && n.focused {
+			ggui.RequestFocus(n)
+		}
+		n.inMenu = false
+	}
+	n.inMenu = true
+	port := n.v.port
+	// An item runs as the menu closes, before or after.
+	n.menu.Popup().OnClose(func() { port.Post(closed) })
+	u.Set(n.v.menuOn, true)
+	n.menu.HandlePointer(ggui.PointerEvent{
+		Kind: ggui.PointerDown, Button: ggui.MouseButtonRight,
+		Pos: n.rect.Origin.Add(ggui.Pt(float64(m.X), float64(m.Y))),
+	})
+	if !n.menu.Popup().IsOpen() { // a native one is over by now
+		closed(u)
 	}
 }
 
@@ -209,7 +251,9 @@ func (n *node) HandleKey(ev ggui.KeyEvent) {
 	case ggui.KeyFocus:
 		n.focus()
 	case ggui.KeyBlur:
-		n.blur()
+		if !n.inMenu {
+			n.blur()
+		}
 	case ggui.KeyPress:
 		k, ok := keys[ev.Key]
 		if !ok {

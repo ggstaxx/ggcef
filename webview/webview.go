@@ -22,11 +22,13 @@ type View struct {
 	// The UI goroutine's.
 	cursor  *ggui.StateValue[ggui.CursorShape]
 	popupAt *ggui.StateValue[ggui.Rect] // in the view; empty for no popup
+	menuOn  *ggui.StateValue[bool]
 
 	mu          sync.Mutex
 	scale       float64
 	editable    bool // what has the focus in the page takes text
 	composition ggcef.Rect
+	loading     ggcef.Loading
 	now         struct { // what the states above are to become
 		cursor  ggui.CursorShape
 		popupAt ggui.Rect
@@ -39,7 +41,8 @@ type View struct {
 // is shown; until then it is hidden, as a page in a background tab is.
 //
 // o.Handler is the application's to use, but for Frame, which is not called:
-// the widget takes the frames.
+// the widget takes the frames. Without its Download, FileDialog or ContextMenu
+// the user is asked as AskDownload, AskFiles and ShowMenu do.
 func New(ctx context.Context, p *ggcef.Process, o ggcef.ViewOptions) (*View, error) {
 	if o.Width == 0 || o.Height == 0 {
 		o.Width, o.Height = 1280, 800
@@ -51,6 +54,7 @@ func New(ctx context.Context, p *ggcef.Process, o ggcef.ViewOptions) (*View, err
 		app: o.Handler, scale: o.Scale,
 		cursor:  ggui.State(ggui.CursorShapeDefault),
 		popupAt: ggui.State(ggui.Rect{}),
+		menuOn:  ggui.State(false),
 	}
 	// FitNone, so that a page that is still being laid out for a new size is
 	// not stretched meanwhile.
@@ -61,6 +65,16 @@ func New(ctx context.Context, p *ggcef.Process, o ggcef.ViewOptions) (*View, err
 	o.Handler.Cursor = v.cursorChanged
 	o.Handler.TextInput = v.textInput
 	o.Handler.Composition = v.compositionMoved
+	o.Handler.Loading = v.loadingChanged
+	if o.Handler.Download == nil {
+		o.Handler.Download = v.AskDownload
+	}
+	if o.Handler.FileDialog == nil {
+		o.Handler.FileDialog = v.AskFiles
+	}
+	if o.Handler.ContextMenu == nil {
+		o.Handler.ContextMenu = func(m *ggcef.ContextMenu) { v.ShowMenu(m, v.MenuItems(m)) }
+	}
 	view, err := p.NewView(ctx, o)
 	if err != nil {
 		v.page.Close()
@@ -120,6 +134,15 @@ func (v *View) frame(f *ggcef.Frame) {
 			ggui.Sz(float64(f.Width)/v.scale, float64(f.Height)/v.scale))
 		v.mu.Unlock()
 		v.changed()
+	}
+}
+
+func (v *View) loadingChanged(l ggcef.Loading) {
+	v.mu.Lock()
+	v.loading = l
+	v.mu.Unlock()
+	if v.app.Loading != nil {
+		v.app.Loading(l)
 	}
 }
 

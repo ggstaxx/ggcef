@@ -37,6 +37,13 @@ type Handler struct {
 	Composition func(Rect)
 	// Popup is told of a window the page wanted to open. None was opened.
 	Popup func(Popup)
+	// Download is asked where to save a file. Without it nothing is downloaded.
+	Download        func(*Download)
+	DownloadUpdated func(DownloadUpdate)
+	// FileDialog is asked for the files a page is to get. Without it there are none.
+	FileDialog func(*FileDialog)
+	// ContextMenu is asked for one. Without it there is none.
+	ContextMenu func(*ContextMenu)
 	// CDPEvent gets the events of the DevTools domains enabled over CDP.
 	CDPEvent func(method string, params json.RawMessage)
 	// Closed is the last call.
@@ -514,6 +521,15 @@ func (v *View) event(name string, params json.RawMessage) {
 	case "popup":
 		var p Popup
 		deliver(params, &p, func() { call(v.h.Popup, p) })
+	case "download":
+		v.askDownload(params)
+	case "download_updated":
+		var p DownloadUpdate
+		deliver(params, &p, func() { call(v.h.DownloadUpdated, p) })
+	case "file_dialog":
+		v.askFileDialog(params)
+	case "context_menu":
+		v.askContextMenu(params)
 	}
 }
 

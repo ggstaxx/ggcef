@@ -18,6 +18,12 @@ const names = .{
     "cef_string_utf16_to_utf8",
     "cef_string_utf16_clear",
     "cef_string_utf8_clear",
+    "cef_string_userfree_utf16_free",
+    "cef_string_list_alloc",
+    "cef_string_list_size",
+    "cef_string_list_value",
+    "cef_string_list_append",
+    "cef_string_list_free",
 };
 
 var table: [names.len]*anyopaque = undefined;

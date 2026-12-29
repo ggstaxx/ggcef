@@ -31,6 +31,10 @@ page, err := webview.New(ctx, p, ggcef.ViewOptions{URL: "https://example.com"})
 widget.Expanded(page.Widget())
 ```
 
+Files are asked for, and downloads saved, with the system's dialogs, and a right
+click opens a menu. The `Download`, `FileDialog` and `ContextMenu` of
+`ViewOptions.Handler` replace each of these.
+
 `go run ./examples/browser https://example.com` is a small browser made of it.
 
 Without ggui, a view gives its frames and takes its input by itself:
@@ -53,7 +57,9 @@ img, err := ggfx.NewExternalIOSurfaceImage(ggfx.IOSurfaceDesc{Surface: f.Surface
 
 ### Not there yet
 
-- Dialogs of pages (`alert`, file choosers), downloads and a context menu.
+- JavaScript dialogs (`alert`, `confirm`, `prompt`) and permission prompts.
+- A folder given to a page has its structure for scripts, but not in a form that
+  the page has Chromium submit.
 - Moving the focus out of a page with Tab.
 - Key codes are those of a US layout, and a page gets no `keydown` for a key an
   input method took.

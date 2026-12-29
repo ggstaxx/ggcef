@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("api.zig");
 const ref = @import("ref.zig");
 const str = @import("str.zig");
+const asks = @import("asks.zig");
 const surface_mac = @import("surface_mac.zig");
 const Surface = surface_mac.Surface;
 const Host = @import("host.zig").Host;
@@ -91,6 +92,8 @@ pub const View = struct {
     display: c.cef_display_handler_t = undefined,
     render: c.cef_render_handler_t = undefined,
     menu: c.cef_context_menu_handler_t = undefined,
+    dialog: c.cef_dialog_handler_t = undefined,
+    download: c.cef_download_handler_t = undefined,
     observer: c.cef_dev_tools_message_observer_t = undefined,
     refs: ref.Count = .{},
 
@@ -106,6 +109,7 @@ pub const View = struct {
     popup: c.cef_rect_t = std.mem.zeroes(c.cef_rect_t),
     elements: [2]Element = .{ .{}, .{} },
     last_surface: u32 = 0,
+    asks: asks.Asks = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
     pub const Create = struct { url: []const u8 = "about:blank", width: u31, height: u31, scale: f32 = 1, fps: u8 = 60 };
@@ -117,12 +121,15 @@ pub const View = struct {
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
         v.* = .{ .host = h, .id = id, .url = url, .size = size, .fps = p.fps };
-        inline for (.{ "client", "life", "load", "display", "render", "menu", "observer" }) |f| ref.init(View, f, v);
+        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
         v.client.get_display_handler = getter("display", c.cef_display_handler_t);
         v.client.get_render_handler = getter("render", c.cef_render_handler_t);
         v.client.get_context_menu_handler = getter("menu", c.cef_context_menu_handler_t);
+        v.client.get_dialog_handler = getter("dialog", c.cef_dialog_handler_t);
+        v.client.get_download_handler = getter("download", c.cef_download_handler_t);
+        asks.install(v);
         v.life.on_after_created = onAfterCreated;
         v.life.on_before_close = onBeforeClose;
         v.life.on_before_popup = onBeforePopup;
@@ -140,7 +147,6 @@ pub const View = struct {
         v.render.on_accelerated_paint = onAcceleratedPaint;
         v.render.on_ime_composition_range_changed = onCompositionRange;
         v.render.on_virtual_keyboard_requested = onKeyboardRequested;
-        v.menu.run_context_menu = runContextMenu;
         v.observer.on_dev_tools_message = onCdp;
         return v;
     }
@@ -255,6 +261,7 @@ pub const View = struct {
         }) !void {
             _ = try ready(v);
             const ev: c.cef_mouse_event_t = .{ .x = p.x, .y = p.y, .modifiers = p.modifiers };
+            if (!p.up) v.asks.finishMenu(null); // or CEF ignores a press that asks for another
             const button = switch (p.button) {
                 .left => c.MBT_LEFT,
                 .middle => c.MBT_MIDDLE,
@@ -291,6 +298,27 @@ pub const View = struct {
             _ = try ready(v);
             v.browser_host.*.ime_cancel_composition.?(v.browser_host);
         }
+        /// Gives a page the files it asked for, or none.
+        pub fn answer_file_dialog(v: *View, p: struct { id: u32, paths: []const []const u8 = &.{} }) !void {
+            try v.asks.answerDialog(p.id, p.paths);
+        }
+        /// Runs a command of CEF's from a context menu, or none.
+        pub fn answer_context_menu(v: *View, p: struct { id: u32, command: ?c_int = null }) !void {
+            try v.asks.answerMenu(p.id, p.command);
+        }
+        /// Downloads url as if a link to it had been saved.
+        pub fn start_download(v: *View, p: struct { url: []const u8 }) !void {
+            _ = try ready(v);
+            var url = str.from(p.url);
+            defer str.clear(&url);
+            v.browser_host.*.start_download.?(v.browser_host, &url);
+        }
+        pub fn save_download(v: *View, p: struct { id: u32, path: []const u8 }) !void {
+            try v.asks.saveDownload(p.id, p.path);
+        }
+        pub fn control_download(v: *View, p: struct { id: u32, action: asks.Asks.DownloadAction }) !void {
+            try v.asks.controlDownload(p.id, p.action);
+        }
     };
 
     fn ready(v: *View) !Browser {
@@ -307,7 +335,7 @@ pub const View = struct {
         }.get;
     }
 
-    fn event(v: *View, name: []const u8, params: anytype) void {
+    pub fn event(v: *View, name: []const u8, params: anytype) void {
         v.host.event(v.id, name, params);
     }
 
@@ -332,6 +360,7 @@ pub const View = struct {
     fn onBeforeClose(self: [*c]c.cef_life_span_handler_t, b: Browser) callconv(.c) void {
         ref.release(b);
         const v = ref.parent(View, "life", self);
+        v.asks.close(v.host.gpa);
         // These hold the view, through the client and the observer.
         ref.release(v.observing);
         ref.release(v.browser_host);
@@ -473,25 +502,6 @@ pub const View = struct {
     fn onKeyboardRequested(self: [*c]c.cef_render_handler_t, b: Browser, mode: c.cef_text_input_mode_t) callconv(.c) void {
         ref.release(b);
         ref.parent(View, "render", self).event("text_input", .{ .active = mode != c.CEF_TEXT_INPUT_MODE_NONE });
-    }
-
-    /// A menu is the host's to show, so CEF's own is not.
-    fn runContextMenu(
-        self: [*c]c.cef_context_menu_handler_t,
-        b: Browser,
-        f: Frame,
-        params: [*c]c.cef_context_menu_params_t,
-        model: [*c]c.cef_menu_model_t,
-        callback: [*c]c.cef_run_context_menu_callback_t,
-    ) callconv(.c) c_int {
-        _ = self;
-        ref.release(b);
-        ref.release(f);
-        ref.release(params);
-        ref.release(model);
-        defer ref.release(callback);
-        callback.*.cancel.?(callback);
-        return 1;
     }
 
     fn onPaint(self: [*c]c.cef_render_handler_t, b: Browser, kind: c.cef_paint_element_type_t, _: usize, _: [*c]const c.cef_rect_t, pixels: ?*const anyopaque, width: c_int, height: c_int) callconv(.c) void {

@@ -1,4 +1,4 @@
-# Helper protocol, version 3
+# Helper protocol, version 4
 
 The host makes a stream socket pair, starts the helper with one end and names
 its descriptor in `GGCEF_FD`. Losing the socket ends the helper. On macOS it

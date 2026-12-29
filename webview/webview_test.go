@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/ggstaxx/ggcef"
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/dev/uitest"
+	"github.com/ironpark/ggui/platform"
 )
 
 func TestMain(m *testing.M) { uitest.Main(m) }
@@ -336,6 +338,62 @@ func TestTypingKoreanOnMacOS(t *testing.T) {
 	w.im.h.Commit("e")
 	w.im.h.Replace("", "é", "")
 	w.becomes(`i.value`, `"하난 é글"`)
+}
+
+func TestAContextMenu(t *testing.T) {
+	w := open(t, `<body style="margin:0">text<style>body>*{position:absolute;left:50px;width:200px;height:40px}</style>
+		<a href="https://example.com/link" style="top:40px">link</a><input id=i value="some words" style="top:100px">`)
+	pick := func(x, y float64, label string) {
+		t.Helper()
+		w.Move(ggui.Pt(x, y))
+		w.step()
+		for _, up := range []bool{false, true} { // a probe has only a left button
+			if err := w.view.MouseButton(ggcef.MouseEvent{X: int(x) - 20, Y: int(y) - 30}, ggcef.ButtonRight, up, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var item ggui.Found
+		w.until(label+" in the menu", func() (ok bool) { item, ok = w.Find(label); return ok })
+		w.click(item.Rect.Center().X, item.Rect.Center().Y)
+		w.until("the menu closed", func() bool { _, open := w.Find(label); return !open })
+	}
+	pick(20+60, 30+50, "Copy Link")
+	if got := w.Window().Clipboard().Read(); got != "https://example.com/link" {
+		t.Errorf("copied %q", got)
+	}
+	w.click(20+60, 30+110)
+	w.becomes(`document.activeElement.id`, `"i"`)
+	pick(20+60, 30+110, "Select All")
+	w.becomes(`[i.selectionStart, i.selectionEnd]`, `[0,10]`)
+	w.until("the input method on", func() bool { return w.im.on > 0 })
+	w.im.h.Commit("new") // the keys are the page's again
+	w.becomes(`i.value`, `"new"`)
+	w.Key("backspace")
+	w.becomes(`i.value`, `"ne"`)
+}
+
+func TestFilesAreAskedForAndSaved(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.png"), filepath.Join(dir, "out.txt")
+	if err := os.WriteFile(in, []byte("picture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := open(t, `<body style="margin:0">text<style>body>*{position:absolute;left:50px;width:200px;height:40px}</style>
+		<input id=f type=file accept=".png" style="top:40px"><a href="data:text/plain,saved" download="page.txt" style="top:100px">save</a>`)
+	ask := &platform.StubFilePicker{Paths: []string{in}}
+	w.Window().SetDialogs(ask)
+	w.click(20+60, 30+50)
+	w.becomes(`f.files[0]?.name`, `"in.png"`)
+	if len(ask.Asked) != 1 || len(ask.Asked[0].Filters) != 1 || !slices.Equal(ask.Asked[0].Filters[0].Extensions, []string{"png"}) {
+		t.Errorf("asked with %+v", ask.Asked)
+	}
+	ask = &platform.StubFilePicker{Paths: []string{out}}
+	w.Window().SetDialogs(ask)
+	w.click(20+60, 30+110)
+	w.until("a file saved", func() bool { b, _ := os.ReadFile(out); return string(b) == "saved" })
+	if len(ask.Asked) != 1 || ask.Asked[0].FileName != "page.txt" {
+		t.Errorf("asked with %+v", ask.Asked)
+	}
 }
 
 func TestASelectOpensOverThePage(t *testing.T) {
