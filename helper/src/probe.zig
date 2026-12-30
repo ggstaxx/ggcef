@@ -18,6 +18,7 @@ pub const Probe = struct {
     render: c.cef_render_handler_t = undefined,
     timeout: c.cef_task_t = undefined,
     finish: c.cef_task_t = undefined,
+    closer: c.cef_task_t = undefined,
     refs: ref.Count = .{},
 
     host: *Host,
@@ -33,7 +34,7 @@ pub const Probe = struct {
     pub fn start(h: *Host) !*Probe {
         const p = try h.gpa.create(Probe);
         p.* = .{ .host = h };
-        inline for (.{ "client", "life", "render", "timeout", "finish" }) |f| ref.init(Probe, f, p);
+        inline for (.{ "client", "life", "render", "timeout", "finish", "closer" }) |f| ref.init(Probe, f, p);
         errdefer ref.release(&p.client);
         p.client.get_life_span_handler = getLife;
         p.client.get_render_handler = getRender;
@@ -44,6 +45,7 @@ pub const Probe = struct {
         p.render.on_accelerated_paint = onAcceleratedPaint;
         p.timeout.execute = onTimeout;
         p.finish.execute = onFinish;
+        p.closer.execute = onCloser;
 
         var info: c.cef_window_info_t = std.mem.zeroes(c.cef_window_info_t);
         info.size = @sizeOf(c.cef_window_info_t);
@@ -90,6 +92,10 @@ pub const Probe = struct {
         if (p.browser_host != null) p.browser_host.*.close_browser.?(p.browser_host, 1);
     }
 
+    fn onCloser(self: [*c]c.cef_task_t) callconv(.c) void {
+        ref.parent(Probe, "closer", self).close();
+    }
+
     fn getLife(self: [*c]c.cef_client_t) callconv(.c) [*c]c.cef_life_span_handler_t {
         return ref.retain(&ref.parent(Probe, "client", self).life);
     }
@@ -101,7 +107,8 @@ pub const Probe = struct {
         defer ref.release(b);
         const p = ref.parent(Probe, "life", self);
         p.browser_host = b.*.get_host.?(b);
-        if (p.answered) p.close();
+        // CEF goes on to use the browser after this.
+        if (p.answered) _ = api.call("cef_post_task", .{ c.TID_UI, ref.retain(&p.closer) });
     }
 
     fn onBeforeClose(self: [*c]c.cef_life_span_handler_t, b: Browser) callconv(.c) void {

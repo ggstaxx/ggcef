@@ -111,6 +111,7 @@ pub const View = struct {
     js: c.cef_jsdialog_handler_t = undefined,
     permission: c.cef_permission_handler_t = undefined,
     observer: c.cef_dev_tools_message_observer_t = undefined,
+    closer: c.cef_task_t = undefined,
     refs: ref.Count = .{},
 
     host: *Host,
@@ -139,6 +140,8 @@ pub const View = struct {
     browser_host: [*c]c.cef_browser_host_t = null,
     observing: [*c]c.cef_registration_t = null,
     closing: bool = false,
+    /// CEF is telling us of the browser, and goes on to use it after that.
+    opening: bool = false,
     popup: c.cef_rect_t = std.mem.zeroes(c.cef_rect_t),
     elements: [2]Element = .{ .{}, .{} },
     last_surface: u32 = 0,
@@ -172,7 +175,7 @@ pub const View = struct {
         const v = try h.gpa.create(View);
         v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations, .popups = p.popups, .fit = p.fit };
         _ = ref.retain(&profile.handler);
-        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "js", "permission", "observer" }) |f| ref.init(View, f, v);
+        inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "js", "permission", "observer", "closer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
         v.client.get_load_handler = getter("load", c.cef_load_handler_t);
         v.client.get_display_handler = getter("display", c.cef_display_handler_t);
@@ -187,6 +190,7 @@ pub const View = struct {
         popups.install(v);
         prompts.install(v);
         requests.install(v);
+        v.closer.execute = onCloser;
         v.life.on_after_created = onAfterCreated;
         v.life.on_before_close = onBeforeClose;
         v.load.on_loading_state_change = onLoadingState;
@@ -244,7 +248,12 @@ pub const View = struct {
     /// Closes the browser, or has onAfterCreated do so if CEF is still making it.
     pub fn close(v: *View) void {
         v.closing = true;
+        if (v.opening) return; // onAfterCreated sees to it
         if (v.browser_host != null) v.browser_host.*.close_browser.?(v.browser_host, 1);
+    }
+
+    fn onCloser(self: [*c]c.cef_task_t) callconv(.c) void {
+        ref.parent(View, "closer", self).close();
     }
 
     /// Ends the host's part in a view that CEF has closed, or never made.
@@ -303,6 +312,7 @@ pub const View = struct {
         /// Closes the view unless the page has its user asked and they stay.
         pub fn request_close(v: *View, _: None) !void {
             _ = try ready(v);
+            if (v.opening) return v.close(); // there is no page yet to ask
             v.browser_host.*.close_browser.?(v.browser_host, 0);
         }
         /// Takes a popup, as `create` would have made it.
@@ -511,7 +521,12 @@ pub const View = struct {
         v.browser = b; // keeps the argument's reference
         v.browser_host = b.*.get_host.?(b);
         v.observing = v.browser_host.*.add_dev_tools_message_observer.?(v.browser_host, ref.retain(&v.observer));
-        if (v.closing) return v.close();
+        v.opening = true;
+        defer {
+            v.opening = false;
+            if (v.closing) _ = api.call("cef_post_task", .{ c.TID_UI, ref.retain(&v.closer) });
+        }
+        if (v.closing) return;
         v.setFit();
         v.event("opened", .{});
         var early = v.early;
