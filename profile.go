@@ -18,6 +18,7 @@ type Profile struct {
 	p    *Process
 	id   uint32 // 0 is the default
 	name string
+	dir  string // empty if it is in memory
 
 	companionMu   sync.Mutex
 	companionView *View
@@ -100,7 +101,8 @@ func (p *Process) NewProfile(ctx context.Context, o ProfileOptions) (*Profile, e
 			return nil, errors.New("ggcef: a profile can not be kept without Options.DataDir")
 		}
 		// Chromium has directories of its own beside it.
-		params["path"] = filepath.Join(p.dataDir, "profile-"+o.Name)
+		pr.dir = filepath.Join(p.dataDir, "profile-"+o.Name)
+		params["path"] = pr.dir
 	}
 	p.mu.Lock()
 	if p.ended {
@@ -119,7 +121,9 @@ func (p *Process) NewProfile(ctx context.Context, o ProfileOptions) (*Profile, e
 	p.mu.Unlock()
 	params["profile"] = pr.id
 	if err := p.call(ctx, 0, "create_profile", params); err != nil {
-		_ = pr.letGo() // it may still have been made, if only ctx ended
+		// It may still have been made, if only ctx ended.
+		_ = p.post(0, "close_profile", map[string]any{"profile": pr.id})
+		pr.forget()
 		return nil, err
 	}
 	return pr, nil
@@ -135,8 +139,9 @@ func (pr *Profile) SetProxy(ctx context.Context, proxy *Proxy) error {
 	return pr.p.call(ctx, 0, "set_proxy", map[string]any{"profile": pr.id, "proxy": params})
 }
 
-// Close closes the profile's views and then the profile. The default one goes
-// only with the process.
+// Close closes the profile's views and then the profile, and returns once all of it is
+// on disk and can be opened again. On Windows that is mostly within a second, but takes
+// many on a slow disk. The default one goes only with the process.
 func (pr *Profile) Close(ctx context.Context) error {
 	if pr.id == 0 {
 		return errors.New("ggcef: the default profile can not be closed")
@@ -162,15 +167,20 @@ func (pr *Profile) Close(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	return pr.letGo()
+	// Answered once its cookies are on disk, for the next to open it.
+	err := pr.p.call(ctx, 0, "close_profile", map[string]any{"profile": pr.id})
+	if err == nil && pr.dir != "" {
+		err = released(ctx, pr.dir)
+	}
+	pr.forget()
+	return err
 }
 
-func (pr *Profile) letGo() error {
-	err := pr.p.post(0, "close_profile", map[string]any{"profile": pr.id})
+// forget has the name be free for another.
+func (pr *Profile) forget() {
 	pr.p.mu.Lock()
 	defer pr.p.mu.Unlock()
 	if pr.p.profiles[pr.name] == pr {
 		delete(pr.p.profiles, pr.name)
 	}
-	return err
 }

@@ -110,6 +110,9 @@ func (o Options) args() ([]string, error) {
 	if o.NoSandbox {
 		args = append(args, "--no-sandbox")
 	}
+	// Chromium's message boxes are not for a helper: nobody answers them, and nothing else
+	// happens until then.
+	args = append(args, "--noerrdialogs")
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		// A view needs no more. The GPU is reached through a display, and is
 		// tried for again and again.

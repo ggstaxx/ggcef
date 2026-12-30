@@ -33,7 +33,8 @@ version.
 of views are, kept in `path` or without one in memory. It is answered when views can
 be made in it, by giving `create` the id. Profile 0 is always there. `set_proxy`
 gives one a `proxy`, `{"server", "username", "password"}`, or with null the system's.
-`close_profile` lets go of one; its views keep it until they are closed.
+`close_profile` lets go of one; its views keep it until they are closed. It is answered
+once the cookies are on disk, which one opened anew in the same `path` then has.
 
 `popup` tells of a page's new tab or window, on the id of the page that opened it, if
 `create` has `"popups": true`. It has the `view`, which the helper has made, its

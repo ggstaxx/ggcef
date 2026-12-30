@@ -10,6 +10,7 @@ const Probe = @import("probe.zig").Probe;
 const Socket = @import("socket.zig").Socket;
 const View = @import("view.zig").View;
 const Profile = @import("profile.zig").Profile;
+const Closing = @import("profile.zig").Closing;
 const Proxy = @import("profile.zig").Proxy;
 const PermissionState = @import("profile.zig").PermissionState;
 const own_id = @import("popups.zig").own_id;
@@ -105,6 +106,12 @@ pub const Host = struct {
     pub fn profileOpened(h: *Host, p: *Profile, result: anyerror!void) void {
         h.answer(0, p.request, "create_profile", result);
         result catch h.dropProfile(p.id);
+    }
+
+    /// Called once the cookies of a profile that is to close are kept.
+    pub fn profileFlushed(h: *Host, p: *Profile, request: u64) void {
+        if (h.profiles.get(p.id) == p) h.dropProfile(p.id);
+        h.answer(0, request, "close_profile", {});
     }
 
     fn dropProfile(h: *Host, id: u32) void {
@@ -233,7 +240,12 @@ pub const Host = struct {
         if (std.mem.eql(u8, req.method, "close_profile")) {
             const params = try parseParams(struct { profile: u32 }, arena, req.params);
             if (params.profile == 0) return error.BadProfileId;
-            return h.dropProfile(params.profile);
+            const p = h.profiles.get(params.profile) orelse return error.NoSuchProfile;
+            Closing.begin(p, req.id) catch {
+                h.dropProfile(params.profile); // it has none to keep
+                return;
+            };
+            return error.AnsweredLater;
         }
         const v = h.views.get(id) orelse return error.NoSuchView;
         inline for (comptime std.meta.declarations(View.Commands)) |name| {

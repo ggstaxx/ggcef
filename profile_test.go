@@ -449,3 +449,29 @@ func TestExtensionsInProfiles(t *testing.T) {
 		t.Errorf("an extension runs in a private profile (%v)", err)
 	}
 }
+
+// One that is opened right after it was closed has all of its databases, and its cookies.
+func TestAProfileIsOpenedAnew(t *testing.T) {
+	ctx, p := startHelper(t, Options{})
+	url := serve(t, `<script>document.cookie = "n=" + (+(document.cookie.split("=")[1] || 0) + 1) + "; max-age=9999"; window.n = document.cookie</script>`)
+	watch := openView(ctx, t, p.Default, "about:blank", Handler{})
+	for i := range 12 {
+		pr := newProfile(ctx, t, p, ProfileOptions{Name: "kept"})
+		var got string
+		eventually(ctx, t, openView(ctx, t, pr, url, Handler{}), `window.n ?? null`, &got)
+		if want := fmt.Sprintf("n=%d", i+1); got != want {
+			t.Fatalf("%s, not %s", got, want)
+		}
+		if err := pr.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Chromium counts what it could not open.
+	var failed struct{ Histograms []json.RawMessage }
+	if err := watch.CDP(ctx, "Browser.getHistograms", map[string]any{"query": "Profile.ProfileError2"}, &failed); err != nil {
+		t.Fatal(err)
+	}
+	if len(failed.Histograms) > 0 {
+		t.Errorf("a profile was not opened whole: %s", failed.Histograms)
+	}
+}

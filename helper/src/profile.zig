@@ -174,6 +174,40 @@ pub const Profile = struct {
     }
 };
 
+/// Answers the host once the cookies of a profile are on disk, and lets go of it.
+/// Chromium writes them half a minute late, and a profile that is opened anew before
+/// that has not got the last ones.
+pub const Closing = struct {
+    callback: c.cef_completion_callback_t = undefined,
+    refs: ref.Count = .{},
+    host: *Host,
+    profile: *Profile,
+    request: u64,
+
+    pub fn begin(p: *Profile, request: u64) !void {
+        const closing = try p.host.gpa.create(Closing);
+        closing.* = .{ .host = p.host, .profile = p, .request = request };
+        _ = ref.retain(&p.handler);
+        ref.init(Closing, "callback", closing);
+        closing.callback.on_complete = onComplete;
+        defer ref.release(&closing.callback);
+        const cookies = p.context.*.get_cookie_manager.?(p.context, null) orelse return error.NoCookies;
+        defer ref.release(cookies);
+        if (cookies.*.flush_store.?(cookies, ref.retain(&closing.callback)) == 0) return error.NoCookies;
+    }
+
+    pub fn destroy(self: *Closing) void {
+        const gpa = self.host.gpa;
+        ref.release(&self.profile.handler);
+        gpa.destroy(self);
+    }
+
+    fn onComplete(self: [*c]c.cef_completion_callback_t) callconv(.c) void {
+        const closing = ref.parent(Closing, "callback", self);
+        closing.host.profileFlushed(closing.profile, closing.request);
+    }
+};
+
 /// CEF calls some completion callbacks also when there is none.
 const Done = struct {
     callback: c.cef_completion_callback_t = std.mem.zeroes(c.cef_completion_callback_t),
