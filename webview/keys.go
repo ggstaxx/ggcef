@@ -17,6 +17,23 @@ type key struct {
 
 func (k key) types() bool { return len(k.plain) == 1 }
 
+// extensionName is what the shortcuts of extensions call the key, or empty.
+func (k key) extensionName() string {
+	for _, prefix := range []string{"Key", "Digit", "Arrow"} {
+		if name, ok := strings.CutPrefix(k.code, prefix); ok {
+			return name
+		}
+	}
+	switch k.code {
+	case "Comma", "Period", "Home", "End", "PageUp", "PageDown", "Space", "Insert", "Delete":
+		return k.code
+	}
+	if k.vk >= 0x70 && k.vk <= 0x7b { // F1 to F12
+		return k.code
+	}
+	return ""
+}
+
 func modifierKey(k key) bool { return k.vk >= 0x10 && k.vk <= 0x12 || k.vk == 0x5b || k.vk == 0x5c }
 
 func (k key) name(shift bool) string {

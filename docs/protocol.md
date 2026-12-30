@@ -1,4 +1,4 @@
-# Helper protocol, version 9
+# Helper protocol, version 10
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way
@@ -33,6 +33,9 @@ version.
 of views are, kept in `path` or without one in memory. It is answered when views can
 be made in it, by giving `create` the id. Profile 0 is always there. `set_proxy`
 gives one a `proxy`, `{"server", "username", "password"}`, or with null the system's.
+The login goes to that server only. An extension may have set another proxy, over which
+nobody but itself has a say: both methods fail with `ProxyTaken` then, or without a
+`proxy` leave it at that.
 `close_profile` lets go of one; its views keep it until they are closed. It is answered
 once the cookies are on disk, which one opened anew in the same `path` then has.
 
@@ -52,6 +55,7 @@ Questions have an `id`, and what they are about waits for the answer:
 | `certificate_error` | whether to go on | `answer` `{"id", "yes"}` |
 | `js_dialog` | what a script does, or whether to leave a page: `kind` is `alert`, `confirm`, `prompt` or `before_unload` | `answer_js_dialog` `{"id", "yes", "text"}` |
 | `permission` | whether `origin` may use the `kinds` | `answer_permission` `{"id", "result"}`, `allow`, `deny` or `dismiss` |
+| `login` | who is there: a site, or with `proxy` one that is not the profile's own, at `host` and `port`, with its `realm` and `scheme`, for the `url` | `answer_login` `{"id", "with"}`, `{"username", "password"}` or null |
 | `unresponsive` | whether to wait for a page that takes no input | `answer_unresponsive` `{"id", "end"}` |
 
 `withdrawn` takes the question `id` back: the page has gone, or takes input again.

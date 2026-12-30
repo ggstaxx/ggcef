@@ -76,6 +76,10 @@ buttons, err := x.Actions(ctx, tab)                        // icons, badges and 
 popup, err := x.Click(ctx, buttons[0].Extension, tab)      // a page to show, or empty
 ```
 
+`webview` has their items in the page's menu and runs their shortcuts. Side panels and
+notifications are shown by the `ExtensionHandler`. Extensions that set a proxy, as those
+of a VPN do, work in profiles that have none of their own.
+
 A page that crashes takes nothing else along, and `Reload` brings it back. If the
 helper itself ends, `Process.Done` is closed and so are all views: `Start` another in the
 same `DataDir`.

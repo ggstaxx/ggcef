@@ -3,6 +3,7 @@ package ggcef
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -148,9 +149,25 @@ type agent struct {
 	id    string // the extension's
 	v     *View
 	about struct {
-		Worker    bool `json:"worker"`
-		Action    bool `json:"action"`
-		ActiveTab bool `json:"activeTab"`
+		Name      string `json:"name"`
+		Version   string `json:"version"`
+		Worker    bool   `json:"worker"`
+		Action    bool   `json:"action"`
+		ActiveTab bool   `json:"activeTab"`
+		Login     bool   `json:"login"` // it may hear of logins
+		Proxy     bool   `json:"proxy"` // it may set one
+		Mac       bool   `json:"mac"`
+		Commands  []struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Key         string `json:"key"`
+			Global      bool   `json:"global"`
+		} `json:"commands"`
+	}
+	// installed is what the extension is to be told by chrome.runtime.onInstalled.
+	installed struct {
+		Reason   string `json:"reason"`
+		Previous string `json:"previousVersion,omitempty"`
 	}
 	granted map[int]bool // the tabs activeTab lets it see; guarded by Extensions.mu
 
@@ -158,10 +175,14 @@ type agent struct {
 	worker string                   // our session with the worker, if it runs
 	ready  chan struct{}            // closed once that has the shim
 	pauses map[string]chan struct{} // of workers that are starting, by session
+	ending map[string]bool          // the sessions of those that are stopping
+	late   map[string]bool          // the targets that are to stop once they are active
+	active map[string]bool          // the targets that are, for good
+	missed bool                     // Chromium has told of the installation before we came
 }
 
 func (x *Extensions) newAgent(ctx context.Context, id string) error {
-	a := &agent{x: x, id: id, granted: map[int]bool{}, ready: make(chan struct{}), pauses: map[string]chan struct{}{}}
+	a := &agent{x: x, id: id, granted: map[int]bool{}, ready: make(chan struct{}), pauses: map[string]chan struct{}{}, ending: map[string]bool{}, late: map[string]bool{}, active: map[string]bool{}}
 	_, err := x.p.hiddenPage(ctx, id+"/manifest.json", Handler{
 		Opened:   func(v *View) { a.v = v },
 		CDPEvent: a.event, sessionEvent: a.workerEvent,
@@ -185,15 +206,26 @@ func (a *agent) start(ctx context.Context) error {
 	// It is told of tabs from here on, and may ask of them.
 	a.x.mu.Lock()
 	a.x.agents[a.id] = a
+	met := a.x.met[a.id]
+	a.x.met[a.id] = true
 	a.x.mu.Unlock()
+	if a.x.p.proxied.Load() {
+		if err := a.v.Eval(ctx, letGoOfProxy, nil); err != nil {
+			return err
+		}
+	}
 	if !a.about.Worker {
 		return nil
 	}
-	err := a.v.CDP(ctx, "Target.setAutoAttach", map[string]any{
-		"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
-		"filter": []map[string]any{{"type": "service_worker"}},
-	}, nil)
-	if err != nil {
+	if !met {
+		if err := a.meet(ctx); err != nil {
+			return err
+		}
+	}
+	if err := a.v.CDP(ctx, "ServiceWorker.enable", nil, nil); err != nil {
+		return err
+	}
+	if err := a.attach(ctx, true); err != nil {
 		return err
 	}
 	// One that does not start, for an error in it, is the extension's trouble.
@@ -202,7 +234,92 @@ func (a *agent) start(ctx context.Context) error {
 	if err := a.wake(short); err != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if a.about.Login && a.about.Proxy {
+		go a.x.logInAhead() // through what it has set before
+	}
+	if a.mu.Lock(); a.missed && !met {
+		_ = a.v.postCDP(a.worker, "Runtime.evaluate", map[string]any{"expression": "chrome.tabs.__ggcef.missed()"})
+	}
+	a.mu.Unlock()
 	return nil
+}
+
+// attach has DevTools attach to the worker each time it starts.
+func (a *agent) attach(ctx context.Context, on bool) error {
+	params := map[string]any{"autoAttach": on, "waitForDebuggerOnStart": on, "flatten": true}
+	if on {
+		params["filter"] = []map[string]any{{"type": "service_worker"}}
+	}
+	return a.v.CDP(ctx, "Target.setAutoAttach", params, nil)
+}
+
+// meet finds out whether the extension is new to the profile. Chromium installs those of
+// the command line each time it starts, and many extensions greet their user then or
+// forget what they were set to. So this is told as when one is loaded anew instead.
+func (a *agent) meet(ctx context.Context) error {
+	c, err := a.x.p.companion(ctx)
+	if err != nil {
+		return err
+	}
+	key, _ := json.Marshal(a.id)
+	version, _ := json.Marshal(a.about.Version)
+	var was string
+	err = c.Eval(ctx, fmt.Sprintf(`chrome.storage.local.get(%[1]s).then(async (all) => {
+		await chrome.storage.local.set({[%[1]s]: %[2]s});
+		return all[%[1]s] ?? "";
+	})`, key, version), &was)
+	a.installed.Reason, a.installed.Previous = "install", ""
+	if was != "" {
+		a.installed.Reason, a.installed.Previous = "update", was
+	}
+	return err
+}
+
+// action is that of the extension while a tab is shown.
+func (a *agent) action(ctx context.Context, tab int) (now Action, err error) {
+	err = a.v.Eval(ctx, fmt.Sprintf(`ggcef.action(%d)`, tab), &now)
+	return now, err
+}
+
+// grant is what activeTab gives once the user has invoked the extension on a tab. The
+// caller holds Extensions.mu.
+func (a *agent) grant(tab int) {
+	if a.about.ActiveTab && a.x.views[tab] != nil {
+		a.granted[tab] = true
+	}
+}
+
+// tell gives an event to the extension, whose worker is there for it then.
+func (a *agent) tell(ctx context.Context, e any) error {
+	if err := a.wake(ctx); err != nil {
+		return err
+	}
+	a.x.mu.Lock()
+	defer a.x.mu.Unlock()
+	a.post("emit", e)
+	return nil
+}
+
+// invoke is tell for what the user has done with the extension on a tab, or 0.
+func (a *agent) invoke(ctx context.Context, tab int, e any) error {
+	a.x.mu.Lock()
+	a.grant(tab)
+	a.x.mu.Unlock()
+	return a.tell(ctx, e)
+}
+
+// evalWorker runs JavaScript in the extension's worker.
+func (a *agent) evalWorker(ctx context.Context, js string, result any) error {
+	if !a.about.Worker {
+		return errors.New("ggcef: the extension has no worker")
+	}
+	if err := a.wake(ctx); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	worker := a.worker
+	a.mu.Unlock()
+	return a.v.evalSession(ctx, worker, js, result)
 }
 
 func (a *agent) gone() bool {
@@ -229,6 +346,13 @@ func (a *agent) event(method string, params json.RawMessage) {
 		Payload   string `json:"payload"`
 		SessionID string `json:"sessionId"`
 		Waiting   bool   `json:"waitingForDebugger"`
+		Versions  []struct {
+			Target string `json:"targetId"`
+			Status string `json:"status"`
+		} `json:"versions"`
+		Target struct {
+			ID string `json:"targetId"`
+		} `json:"targetInfo"`
 	}
 	if json.Unmarshal(params, &p) != nil {
 		return
@@ -240,13 +364,47 @@ func (a *agent) event(method string, params json.RawMessage) {
 			go a.x.answer(a, r)
 		}
 	case "Target.attachedToTarget":
+		if !p.Waiting {
+			// It has run without the shim, and may have told Chromium's functions what
+			// they do not do. It starts again, which a worker always has to expect.
+			a.mu.Lock()
+			a.missed, a.ending[p.SessionID], a.late[p.Target.ID] = true, true, true
+			a.mu.Unlock()
+			a.stopLate()
+			return
+		}
 		pauses := make(chan struct{}, 16)
 		a.mu.Lock()
 		a.pauses[p.SessionID] = pauses
 		a.mu.Unlock()
-		go a.workerStarted(p.SessionID, p.Waiting, pauses)
+		go a.workerStarted(p.SessionID, pauses)
+	case "ServiceWorker.workerVersionUpdated":
+		a.mu.Lock()
+		for _, v := range p.Versions {
+			if v.Target != "" && v.Status == "activated" {
+				a.active[v.Target] = true
+			}
+		}
+		a.mu.Unlock()
+		a.stopLate()
 	case "Target.detachedFromTarget":
 		a.workerEnded(p.SessionID)
+		a.mu.Lock()
+		delete(a.ending, p.SessionID)
+		a.mu.Unlock()
+	}
+}
+
+// stopLate stops the workers that are to start again. One that is being installed would
+// be gone for good.
+func (a *agent) stopLate() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for target := range a.late {
+		if a.active[target] {
+			delete(a.late, target)
+			_ = a.v.postCDP("", "Target.closeTarget", map[string]any{"targetId": target})
+		}
 	}
 }
 
@@ -263,6 +421,9 @@ func (a *agent) workerEvent(session, method string) {
 		}
 	case "Inspector.targetCrashed": // or it was stopped
 		a.workerEnded(session)
+		a.mu.Lock()
+		a.ending[session] = true
+		a.mu.Unlock()
 		// The next one is then attached to as this was, before its first line.
 		_ = a.v.postCDP("", "Target.detachFromTarget", map[string]any{"sessionId": session})
 	}
@@ -277,16 +438,11 @@ func (a *agent) workerEnded(session string) {
 	}
 }
 
-// workerStarted gives a worker the shim, before its first line if it is waiting.
-func (a *agent) workerStarted(session string, waiting bool, pauses <-chan struct{}) {
+// workerStarted gives a worker that is waiting the shim, before its first line.
+func (a *agent) workerStarted(session string, pauses <-chan struct{}) {
 	ctx, cancel := context.WithTimeout(a.x.ctx, 10*time.Second)
 	defer cancel()
-	var err error
-	if waiting {
-		err = a.shimAtStart(ctx, session, pauses)
-	} else {
-		err = a.shimLate(ctx, session)
-	}
+	err := a.shimAtStart(ctx, session, pauses)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, there := a.pauses[session]; !there || err != nil {
@@ -330,20 +486,6 @@ func (a *agent) shimAtStart(ctx context.Context, session string, pauses <-chan s
 	}
 }
 
-// shimLate is for a worker that was running before we came. One that is only
-// starting has no chrome object yet, and does not run timers either.
-func (a *agent) shimLate(ctx context.Context, session string) error {
-	for {
-		done, err := a.shim(ctx, session)
-		if err != nil || done {
-			return err
-		}
-		if err := pause(ctx); err != nil {
-			return err
-		}
-	}
-}
-
 // shim gives the shim to a worker, if that can take it yet. A worker that is
 // stopped answers this, but settles no promise.
 func (a *agent) shim(ctx context.Context, session string) (done bool, err error) {
@@ -363,26 +505,33 @@ func (a *agent) wake(ctx context.Context) error {
 	if !a.about.Worker {
 		return nil
 	}
-	if err := a.v.CDP(ctx, "ServiceWorker.enable", nil, nil); err != nil {
-		return err
-	}
-	defer a.v.postCDP("", "ServiceWorker.disable", nil)
-	for {
+	for tries := 1; ; tries++ {
 		a.mu.Lock()
-		worker, starting, ready := a.worker, len(a.pauses) > 0, a.ready
+		worker, starting, ending, ready := a.worker, len(a.pauses) > 0, len(a.ending) > 0, a.ready
 		a.mu.Unlock()
 		if worker != "" {
 			return nil
 		}
-		if !starting {
+		// One that starts before we have let go of the last is not attached to.
+		if !starting && !ending {
+			a.mu.Lock()
+			a.missed = true // or it would have been started for that
+			a.mu.Unlock()
 			// Of one just installed Chromium may not know yet.
 			if err := a.v.CDP(ctx, "ServiceWorker.startWorker", map[string]any{"scopeURL": extensionScheme + a.id + "/"}, nil); err != nil {
 				return err
 			}
 		}
+		if tries%5 == 0 && !starting && !ending { // Chromium started it, then
+			for _, on := range []bool{false, true} {
+				if err := a.attach(ctx, on); err != nil {
+					return err
+				}
+			}
+		}
 		select {
 		case <-ready:
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		case <-ctx.Done():
 			return ctx.Err()
 		}

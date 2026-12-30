@@ -77,16 +77,20 @@ type webProxy struct {
 	mu                 sync.Mutex
 	asked              []string // of those that logged in
 	refused, wrong     int      // without a login, and with another
+	logins             []string // all there were
 }
 
 func newWebProxy(t *testing.T, username, password string, pages map[string]string) *webProxy {
 	x := &webProxy{username: username, password: password}
-	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(username+":"+password))
 	x.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		x.mu.Lock()
 		defer x.mu.Unlock()
-		if username != "" && r.Header.Get("Proxy-Authorization") != want {
-			if r.Header.Get("Proxy-Authorization") == "" {
+		login := r.Header.Get("Proxy-Authorization")
+		if login != "" {
+			x.logins = append(x.logins, login)
+		}
+		if x.username != "" && login != x.login() {
+			if login == "" {
 				x.refused++
 			} else {
 				x.wrong++
@@ -116,6 +120,10 @@ func newWebProxy(t *testing.T, username, password string, pages map[string]strin
 }
 
 func (x *webProxy) proxy() *Proxy { return &Proxy{x.URL, x.username, x.password} }
+
+func (x *webProxy) login() string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(x.username+":"+x.password))
+}
 
 func (x *webProxy) got(url string) bool {
 	x.mu.Lock()

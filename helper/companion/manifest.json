@@ -4,5 +4,5 @@
   "description": "Tells ggcef the tab ids of its views and which extensions there are. Has no content scripts and no worker.",
   "version": "1.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvBTn48RgggQevyxDIYN4U3uwez/dgX1SlQ2xGUjg4so/WwNlS9wogH7nUerDdoXyylxRAEpjqtrOM0JtNbKyJbKHcWMjTLu2OdUXZPbI4RvxR9cC8O++dj/h3nq9g5kBn1G1UFuOCNM57PMO9ohEshNGTLTEABIewE+A/SXNGtzOuDH2r4MljARGECgW4UKhBpGrP5xJCoWRAjP4Wn0XSozeuatLOdEy3vfLZFhWexztel6yrapZSXD00RV456hNl5Oro7gSQyp2YR3IaS4vXKKi0ocrndE8SVl13e1/qfHHYd7Rmac+i51uvq2wkwkcmdpwLjAM4cTSaMgc/EXcPQIDAQAB",
-  "permissions": ["debugger", "management", "tabs"]
+  "permissions": ["debugger", "management", "storage", "tabs", "webNavigation"]
 }

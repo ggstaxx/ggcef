@@ -142,25 +142,89 @@ test isExternal {
     for ([_][]const u8{ "", "https://x", "HTTPS://x", "about:blank", "blob:https://x/1", "chrome-extension://a/b" }) |url| try std.testing.expect(!isExternal(url));
 }
 
-/// Sites that ask who is there are not answered, only the profile's proxy.
+/// The profile's proxy is answered here, and of others and of sites the host is asked.
 fn getCredentials(
     self: [*c]c.cef_request_handler_t,
     b: Browser,
-    _: [*c]const c.cef_string_t,
+    url: [*c]const c.cef_string_t,
     is_proxy: c_int,
-    _: [*c]const c.cef_string_t,
-    _: c_int,
-    _: [*c]const c.cef_string_t,
-    _: [*c]const c.cef_string_t,
+    host: [*c]const c.cef_string_t,
+    port: c_int,
+    realm: [*c]const c.cef_string_t,
+    scheme: [*c]const c.cef_string_t,
     callback: [*c]c.cef_auth_callback_t,
 ) callconv(.c) c_int {
     ref.release(b);
-    defer ref.release(callback);
     const v = ref.parent(View, "request", self);
-    if (is_proxy == 0) return 0;
-    if (v.logins.fetchAdd(1, .monotonic) >= max_logins) return 0;
-    return @intFromBool(v.profile.logIn(callback));
+    if (v.logins.fetchAdd(1, .monotonic) >= max_logins) {
+        ref.release(callback);
+        return 0;
+    }
+    Login.post(v, callback, .{ .url = url, .host = host, .realm = realm, .scheme = scheme }, port, is_proxy != 0) catch return 0;
+    return 1;
 }
+
+/// Takes the question of a login to CEF's UI thread, where the view is.
+const Login = struct {
+    task: c.cef_task_t = undefined,
+    refs: ref.Count = .{},
+    view: *View,
+    callback: [*c]c.cef_auth_callback_t,
+    arena: std.heap.ArenaAllocator,
+    url: []const u8 = "",
+    host: []const u8 = "",
+    realm: []const u8 = "",
+    scheme: []const u8 = "",
+    port: c_int,
+    is_proxy: bool,
+
+    const Texts = struct { url: Text, host: Text, realm: Text, scheme: Text };
+    const Text = [*c]const c.cef_string_t;
+
+    /// Takes the callback.
+    fn post(v: *View, callback: [*c]c.cef_auth_callback_t, texts: Texts, port: c_int, is_proxy: bool) !void {
+        const l = v.host.gpa.create(Login) catch |e| {
+            ref.release(callback);
+            return e;
+        };
+        l.* = .{ .view = v, .callback = callback, .arena = .init(v.host.gpa), .port = port, .is_proxy = is_proxy };
+        ref.init(Login, "task", l);
+        l.task.execute = execute;
+        _ = ref.retain(&v.client);
+        inline for (comptime std.meta.fieldNames(Texts)) |name| {
+            @field(l, name) = str.toUtf8(l.arena.allocator(), @field(texts, name)) catch "";
+        }
+        if (is_proxy and v.profile.logIn(l.host, port, callback)) {
+            ref.release(&l.task);
+            return;
+        }
+        _ = api.call("cef_post_task", .{ c.TID_UI, &l.task }); // takes our reference
+    }
+
+    pub fn destroy(l: *Login) void {
+        const gpa = l.view.host.gpa;
+        ref.release(l.callback); // unanswered, which cancels
+        l.arena.deinit();
+        ref.release(&l.view.client);
+        gpa.destroy(l);
+    }
+
+    fn execute(self: [*c]c.cef_task_t) callconv(.c) void {
+        const l = ref.parent(Login, "task", self);
+        const callback = l.callback;
+        l.callback = null;
+        const id = l.view.asks.login(l.view, callback) orelse return;
+        l.view.event("login", .{
+            .id = id,
+            .url = l.url,
+            .proxy = l.is_proxy,
+            .host = l.host,
+            .port = l.port,
+            .realm = l.realm,
+            .scheme = l.scheme,
+        });
+    }
+};
 
 fn onCertificateError(
     self: [*c]c.cef_request_handler_t,

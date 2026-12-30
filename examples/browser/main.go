@@ -1,4 +1,5 @@
-// Command browser is a window with tabs, an address field and the buttons of extensions.
+// Command browser is a window with tabs, an address field and what extensions show: their
+// buttons, menus, side panels and notifications.
 //
 //	zig build && go run ./examples/browser https://example.com
 package main
@@ -86,6 +87,7 @@ func newBrowser(ctx context.Context, profile *ggcef.Profile, extensions bool) (b
 		field:   ggui.State(""), noBack: ggui.State(true), noForward: ggui.State(true),
 		tabs: ggui.State(&tabRow{}), shown: ggui.State[*page](nil),
 		actions: ggui.State(&actionRow{}), popup: ggui.State[*page](nil), popupOpen: ggui.State(false),
+		side: ggui.State[*panel](nil), notes: map[*ggcef.Notification]ui.ToastHandle{},
 		events: make(chan func(ggui.UI), 64),
 	}
 	if extensions {
@@ -104,6 +106,7 @@ type browser struct {
 	mu     sync.Mutex // held while extensions are told of a change, for them to hear of one at a time
 	pages  []*page
 	active *page
+	panel  *panel // beside the page, or nil
 
 	// The UI goroutine's.
 	field             *ggui.StateValue[string]
@@ -113,6 +116,8 @@ type browser struct {
 	actions           *ggui.StateValue[*actionRow]
 	popup             *ggui.StateValue[*page] // of an action
 	popupOpen         *ggui.StateValue[bool]
+	side              *ggui.StateValue[*panel]
+	notes             map[*ggcef.Notification]ui.ToastHandle
 	events            chan func(ggui.UI) // what is to be done there, until there is a window to do it in
 }
 
@@ -124,6 +129,12 @@ type (
 	}
 	actionRow struct{ actions []ggcef.Action }
 )
+
+// panel is the side panel of an extension.
+type panel struct {
+	ggcef.SidePanel
+	*page
+}
 
 type page struct {
 	*webview.View
@@ -268,6 +279,21 @@ func (b *browser) extensionHandler() ggcef.ExtensionHandler {
 			return nil
 		},
 		OpenPopup: func(ctx context.Context, extension string) error { return b.click(ctx, extension) },
+		OpenSidePanel: func(ctx context.Context, p ggcef.SidePanel) error {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.showPanel(ctx, p)
+		},
+		CloseSidePanel: func(ctx context.Context, extension string, _ *ggcef.View) error {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.panel != nil && b.panel.Extension == extension {
+				return b.showPanel(ctx, ggcef.SidePanel{})
+			}
+			return nil
+		},
+		Notify:            b.notify,
+		CloseNotification: func(n *ggcef.Notification) { b.events <- func(ggui.UI) { b.unnotify(n) } },
 		ActionsChanged: func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -288,6 +314,95 @@ func (b *browser) showActions(ctx context.Context, p *page) {
 		log.Print(err)
 	}
 	b.events <- func(u ggui.UI) { u.Set(b.actions, &actionRow{actions}) }
+	if b.panel == nil {
+		return
+	}
+	// The panel may be another for this tab, or none.
+	is, err := b.extensions.SidePanel(ctx, b.panel.Extension, p.View.View)
+	if err == nil {
+		err = b.showPanel(ctx, is)
+	}
+	if err != nil {
+		log.Print(err)
+	}
+}
+
+// showPanel has a panel take the place of the one shown, or none without a URL. The
+// caller holds mu.
+func (b *browser) showPanel(ctx context.Context, is ggcef.SidePanel) error {
+	was := b.panel
+	if was != nil && was.URL == is.URL {
+		return nil
+	}
+	var next *panel
+	if is.URL != "" {
+		view, err := webview.New(ctx, b.profile, ggcef.ViewOptions{URL: is.URL})
+		if err != nil {
+			return err
+		}
+		next = &panel{is, &page{View: view}}
+	}
+	b.panel = next
+	b.events <- func(u ggui.UI) {
+		u.Set(b.side, next)
+		if was != nil {
+			_ = was.page.Close()
+		}
+	}
+	if was != nil {
+		b.extensions.SidePanelClosed(was.SidePanel)
+	}
+	return nil
+}
+
+// notify shows a notification in the window. A browser would have the system do it.
+func (b *browser) notify(n *ggcef.Notification) {
+	tell := func(f func(context.Context) error) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := f(ctx); err != nil {
+				log.Print(err)
+			}
+		}()
+	}
+	b.events <- func(u ggui.UI) {
+		for old := range b.notes {
+			if old.Extension == n.Extension && old.ID == n.ID {
+				b.unnotify(old)
+			}
+		}
+		t := ui.Toast(cmp.Or(n.Title, n.Name), n.Message).Duration(8 * time.Second)
+		if n.Stays {
+			t = t.Duration(0)
+		}
+		if len(n.Buttons) > 0 {
+			t = t.Action(n.Buttons[0], func(ggui.UI) {
+				tell(func(ctx context.Context) error { return n.ClickButton(ctx, 0) })
+			})
+		} else {
+			t = t.Action("Open", func(ggui.UI) { tell(n.Click) })
+		}
+		b.notes[n] = t.Show(u)
+		var watch func(ggui.UI)
+		watch = func(ggui.UI) {
+			shown, ok := b.notes[n]
+			switch {
+			case !ok: // the extension took it away
+			case shown.Active():
+				time.AfterFunc(time.Second, func() { b.events <- watch })
+			default:
+				delete(b.notes, n)
+				tell(func(ctx context.Context) error { return n.Closed(ctx, n.Stays) })
+			}
+		}
+		watch(u)
+	}
+}
+
+func (b *browser) unnotify(n *ggcef.Notification) {
+	b.notes[n].Dismiss()
+	delete(b.notes, n)
 }
 
 // click is the user's on the button of an extension.
@@ -400,13 +515,36 @@ func (b *browser) build(build ggui.Build) ggui.Widget {
 			})),
 			popup,
 		).Space(2)).Pad(8),
-		widget.Expanded(at(b.shown, func(p *page) ggui.Widget {
-			if p == nil {
-				return widget.Column()
-			}
-			return p.Widget()
-		})),
+		widget.Expanded(widget.Row(
+			widget.Expanded(at(b.shown, func(p *page) ggui.Widget {
+				if p == nil {
+					return widget.Column()
+				}
+				return p.Widget()
+			})),
+			at(b.side, b.beside),
+		)),
 	)
+}
+
+// beside is a side panel with its name.
+func (b *browser) beside(p *panel) ggui.Widget {
+	if p == nil {
+		return widget.Column()
+	}
+	return widget.Box(widget.Column(
+		widget.Box(widget.Row(
+			widget.Expanded(widget.Text(p.Name)),
+			ui.Button("×", func(ggui.UI) {
+				go func() {
+					b.mu.Lock()
+					defer b.mu.Unlock()
+					_ = b.showPanel(context.Background(), ggcef.SidePanel{})
+				}()
+			}).Ghost(),
+		)).Pad(4, 8),
+		widget.Expanded(p.Widget()),
+	)).Width(360)
 }
 
 // button is that of an extension.
@@ -420,7 +558,7 @@ func (b *browser) button(a ggcef.Action) ggui.Widget {
 	if a.Badge != "" {
 		face = append(face, widget.Text(a.Badge))
 	}
-	return ui.ButtonWith(widget.Row(face...).Space(1), func(ggui.UI) {
+	button := ui.ButtonWith(widget.Row(face...).Space(1), func(ggui.UI) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -429,6 +567,14 @@ func (b *browser) button(a ggcef.Action) ggui.Widget {
 			}
 		}()
 	}).Ghost().Disabled(!a.Enabled).Name(a.Name)
+	return ui.NativeContextMenuFunc(button, func() []ggui.MenuItem {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.active == nil {
+			return nil
+		}
+		return webview.ExtensionItems(b.extensions.ActionMenu(a.Extension, b.active.View.View))
+	})
 }
 
 func short(s string) string {

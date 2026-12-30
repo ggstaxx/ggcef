@@ -40,7 +40,7 @@ type window struct {
 func open(t *testing.T, body string) *window { return openWith(t, ggcef.Handler{}, body) }
 
 // openWith is open for an application that has h.
-func openWith(t *testing.T, h ggcef.Handler, body string) *window {
+func openWith(t *testing.T, h ggcef.Handler, body string, extensions ...string) *window {
 	t.Helper()
 	app := os.Getenv("GGCEF_APP")
 	if app == "" {
@@ -55,7 +55,7 @@ func openWith(t *testing.T, h ggcef.Handler, body string) *window {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
-	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Stderr: os.Stderr, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
+	p, err := ggcef.Start(ctx, ggcef.Options{App: app, DataDir: t.TempDir(), MockKeychain: true, Stderr: os.Stderr, Extensions: extensions, Args: strings.Fields(os.Getenv("GGCEF_TEST_ARGS"))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -482,3 +482,67 @@ func (f *measured) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
 }
 
 func (f *measured) Paint(pc *ggui.Paint) { pc.Child(f.page) }
+
+// Extensions have items in the page's menu, and take their keys before the page does.
+func TestMenusAndKeysOfExtensions(t *testing.T) {
+	dir, err := filepath.Abs(filepath.Join("..", "testdata", "ext-menu"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := openWith(t, ggcef.Handler{}, `<title>one</title><body style="margin:0"><input id=i style="width:200px;height:40px"><p>text<script>var seen = [];
+		addEventListener("keydown", e => seen.push(e.code))</script>`, dir)
+	notes := make(chan string, 8)
+	x, err := w.p.Default.StartExtensions(w.ctx, ggcef.ExtensionHandler{Notify: func(n *ggcef.Notification) { notes <- n.Message }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.SetTabs(w.ctx, ggcef.Tabs{Views: []*ggcef.View{w.view.View}, Active: w.view.View}); err != nil {
+		t.Fatal(err)
+	}
+	told := func(want string) {
+		t.Helper()
+		w.until(want, func() bool {
+			select {
+			case got := <-notes:
+				if got != want {
+					t.Fatalf("the extension saw %s, not %s", got, want)
+				}
+				return true
+			default:
+				return false
+			}
+		})
+	}
+	told("installed") // it has its menu by now
+	w.Move(ggui.Pt(60, 200))
+	w.step()
+	for _, up := range []bool{false, true} {
+		if err := w.view.MouseButton(ggcef.MouseEvent{X: 40, Y: 170}, ggcef.ButtonRight, up, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, label := range []string{"ggcef menu", "Page & more"} {
+		var item ggui.Found
+		w.until(label+" in the menu", func() (ok bool) { item, ok = w.Find(label); return ok })
+		w.click(item.Rect.Center().X, item.Rect.Center().Y)
+	}
+	told("page on one")
+
+	w.click(60, 50)
+	w.becomes(`document.activeElement.id`, `"i"`)
+	mod := ggui.Mods{Shift: true, Ctrl: runtime.GOOS != "darwin", Meta: runtime.GOOS == "darwin"}
+	for range 3 { // held
+		w.view.node.HandleKey(ggui.KeyEvent{Kind: ggui.KeyPress, Key: ggui.KeyY, Mods: mod})
+	}
+	told("go on one")
+	w.view.node.HandleKey(ggui.KeyEvent{Kind: ggui.KeyPress, Key: ggui.KeyU, Mods: ggui.Mods{Alt: true, Shift: true}})
+	w.view.node.HandleKey(ggui.KeyEvent{Kind: ggui.KeyText, Text: "¨"})
+	w.view.node.HandleKeyRelease(ggui.KeyEvent{Kind: ggui.KeyRelease, Key: ggui.KeyU})
+	told("click on one")
+	w.view.node.HandleKey(ggui.KeyEvent{Kind: ggui.KeyPress, Key: ggui.KeyY})
+	w.view.node.HandleKeyRelease(ggui.KeyEvent{Kind: ggui.KeyRelease, Key: ggui.KeyY})
+	w.becomes(`[seen.join(), i.value.includes("¨")]`, `["KeyY",false]`)
+	if len(notes) > 0 {
+		t.Errorf("more came of it: %s", <-notes)
+	}
+}

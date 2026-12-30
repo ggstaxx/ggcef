@@ -27,6 +27,7 @@ pub const Asks = struct {
     menu_id: u32 = 0,
     downloads: std.AutoHashMapUnmanaged(u32, Download) = .empty,
     decisions: std.AutoHashMapUnmanaged(u32, [*c]c.cef_callback_t) = .empty,
+    logins: std.AutoHashMapUnmanaged(u32, [*c]c.cef_auth_callback_t) = .empty,
 
     /// An id for a question.
     pub fn next(a: *Asks) u32 {
@@ -45,6 +46,10 @@ pub const Asks = struct {
         while (decisions.next()) |d| finishDecision(d.*, false);
         a.decisions.deinit(gpa);
         a.decisions = .empty;
+        var logins = a.logins.valueIterator();
+        while (logins.next()) |l| finishLogin(l.*, null);
+        a.logins.deinit(gpa);
+        a.logins = .empty;
         var downloads = a.downloads.valueIterator();
         while (downloads.next()) |d| {
             if (d.item != null) d.item.*.cancel.?(d.item);
@@ -101,7 +106,38 @@ pub const Asks = struct {
         if (yes) callback.*.cont.?(callback) else callback.*.cancel.?(callback);
     }
 
+    /// Takes a question for a login, and returns its id, as decide does.
+    pub fn login(a: *Asks, v: *View, callback: [*c]c.cef_auth_callback_t) ?u32 {
+        const id = a.next();
+        if (v.browser == null or v.closing) {
+            finishLogin(callback, null);
+            return null;
+        }
+        a.logins.put(v.host.gpa, id, callback) catch {
+            finishLogin(callback, null);
+            return null;
+        };
+        return id;
+    }
+
+    pub const Credentials = struct { username: []const u8, password: []const u8 };
+
+    fn finishLogin(callback: [*c]c.cef_auth_callback_t, with: ?Credentials) void {
+        defer ref.release(callback);
+        const l = with orelse return callback.*.cancel.?(callback);
+        var username = str.from(l.username);
+        defer str.clear(&username);
+        var password = str.from(l.password);
+        defer str.clear(&password);
+        callback.*.cont.?(callback, &username, &password);
+    }
+
     // ---- the host's answers ----
+
+    pub fn answerLogin(a: *Asks, id: u32, with: ?Credentials) !void {
+        const l = a.logins.fetchRemove(id) orelse return error.NoSuchQuestion;
+        finishLogin(l.value, with);
+    }
 
     pub fn answerDecision(a: *Asks, id: u32, yes: bool) !void {
         const d = a.decisions.fetchRemove(id) orelse return error.NoSuchQuestion;

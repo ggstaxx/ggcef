@@ -1,9 +1,11 @@
 package webview
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ggstaxx/ggcef"
 	"github.com/ironpark/ggui"
@@ -110,8 +112,39 @@ func (v *View) ShowMenu(m *ggcef.ContextMenu, items []ggui.MenuItem) {
 	}
 }
 
-// MenuItems is what a browser offers for m: the page's own when the application's
-// Handler has no ContextMenu.
+// ExtensionItems are what extensions have added to a menu, as ggcef's
+// ContextMenu.ExtensionItems and Extensions.ActionMenu tell of them.
+func ExtensionItems(of []ggcef.MenuItem) []ggui.MenuItem {
+	var items []ggui.MenuItem
+	for _, i := range of {
+		var item ggui.MenuItem
+		switch {
+		case i.Separator:
+			item = ggui.MenuSeparator()
+		case len(i.Items) > 0:
+			item = ggui.Menu(i.Title, ExtensionItems(i.Items)...)
+		default:
+			item = ggui.MenuAction(i.Title, "", func() {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					_ = i.Click(ctx)
+				}()
+			})
+		}
+		if i.Disabled {
+			item.Enabled = ggui.Const(false)
+		}
+		if i.Checkable {
+			item.Checked = ggui.Const(i.Checked)
+		}
+		items = append(items, item)
+	}
+	return items
+}
+
+// MenuItems is what a browser offers for m, with what extensions have added: the page's
+// own when the application's Handler has no ContextMenu.
 func (v *View) MenuItems(m *ggcef.ContextMenu) []ggui.MenuItem {
 	var items []ggui.MenuItem
 	add := func(group ...ggui.MenuItem) {
@@ -177,6 +210,7 @@ func (v *View) MenuItems(m *ggcef.ContextMenu) []ggui.MenuItem {
 		add(action("Back", l.CanGoBack, func() { _ = v.Back() }), action("Forward", l.CanGoForward, func() { _ = v.Forward() }),
 			action("Reload", true, func() { _ = v.Reload(false) }))
 	}
+	add(ExtensionItems(m.ExtensionItems())...)
 	return items
 }
 

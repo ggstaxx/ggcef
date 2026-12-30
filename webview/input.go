@@ -45,7 +45,14 @@ type node struct {
 	composing bool                      // the page shows a composition
 	before    string                    // what was typed since the caret last moved otherwise, which is before it
 	held      map[string]ggcef.KeyEvent // keys the page knows to be down, by code
+	shortcut  shortcut                  // the last that an extension took
 	untyped   *ggcef.KeyEvent           // the key that went down last, if its text is yet to come
+}
+
+// shortcut is a key that ran a command of an extension, which the page is not told of.
+type shortcut struct {
+	code string    // until the key is let go of, or another goes down
+	last time.Time // it went down, or repeated
 }
 
 func newNode(m *ggui.Mount, v *View) *node {
@@ -266,6 +273,9 @@ func (n *node) HandleKey(ev ggui.KeyEvent) {
 		if !ok {
 			return
 		}
+		if n.runShortcut(k, ev.Mods) {
+			return
+		}
 		e := ggcef.KeyEvent{
 			Modifiers: modifiers(ev.Mods), Code: k.code, WindowsKeyCode: k.vk,
 			Key: k.name(ev.Mods.Shift), Commands: editCommands(ev.Key, ev.Mods),
@@ -281,6 +291,9 @@ func (n *node) HandleKey(ev ggui.KeyEvent) {
 			n.untyped = &e
 		}
 	case ggui.KeyText:
+		if n.shortcut.code != "" {
+			return // what Option types on macOS
+		}
 		if editable, _ := n.v.textField(); editable {
 			n.ime.Typed(ev.Text)
 		} else {
@@ -289,10 +302,30 @@ func (n *node) HandleKey(ev ggui.KeyEvent) {
 	}
 }
 
+// runShortcut is whether the key is an extension's. It is once for a key that is held.
+func (n *node) runShortcut(k key, m ggui.Mods) bool {
+	const repeats = 700 * time.Millisecond // macOS may not tell of the release in between
+	now := time.Now()
+	if n.shortcut.code == k.code && now.Sub(n.shortcut.last) < repeats {
+		n.shortcut.last = now
+		return true
+	}
+	n.shortcut = shortcut{}
+	if !n.v.RunShortcut(ggcef.Shortcut{Ctrl: m.Ctrl, Alt: m.Alt, Shift: m.Shift, Meta: m.Meta, Key: k.extensionName()}) {
+		return false
+	}
+	n.shortcut = shortcut{k.code, now}
+	n.untyped = nil
+	return true
+}
+
 func (n *node) HandleKeyRelease(ev ggui.KeyEvent) {
 	k, ok := keys[ev.Key]
 	if !ok {
 		return
+	}
+	if k.code == n.shortcut.code {
+		n.shortcut = shortcut{}
 	}
 	if e, ok := n.held[k.code]; ok {
 		e.Modifiers = modifiers(ev.Mods)
@@ -417,6 +450,9 @@ func (n *node) compose(text string, caret int) {
 }
 
 func (n *node) commit(text string) {
+	if n.shortcut.code != "" {
+		return
+	}
 	switch {
 	case openHangul(n.before) && n.composing:
 		n.finish()

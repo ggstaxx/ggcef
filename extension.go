@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -31,8 +32,20 @@ type ExtensionHandler struct {
 	CloseTab func(ctx context.Context, v *View) error
 	// OpenPopup shows the popup of the extension's action, as a click on it would.
 	OpenPopup func(ctx context.Context, extension string) error
-	// ActionsChanged says that Extensions.Actions may have other answers now.
+	// ActionsChanged says that Extensions.Actions, SidePanel and Commands may have
+	// other answers now.
 	ActionsChanged func()
+	// OpenSidePanel shows the page of an extension beside the tabs, in place of the one
+	// that is there. Chromium lets extensions ask only after the user has done something;
+	// here they always can.
+	OpenSidePanel func(ctx context.Context, p SidePanel) error
+	// CloseSidePanel closes that of an extension while tab is shown.
+	CloseSidePanel func(ctx context.Context, extension string, tab *View) error
+	// Notify shows a notification. Without it extensions are told that the user wants
+	// none.
+	Notify func(n *Notification)
+	// CloseNotification takes one away that the extension does not want shown any more.
+	CloseNotification func(n *Notification)
 }
 
 // NewTab is a tab an extension wants.
@@ -76,6 +89,9 @@ type Extensions struct {
 	windows []int         // tabs that are windows of their own
 	views   map[int]*View // of all of these
 	changed bool          // ActionsChanged is about to be called
+	menus   map[string]menu
+	notes   map[string]map[string]*Notification // by extension and id
+	met     map[string]bool                     // whose agents there have been
 }
 
 //go:embed extension_shim.js
@@ -113,7 +129,10 @@ func (p *Profile) StartExtensions(ctx context.Context, h ExtensionHandler) (*Ext
 	if p.p.extensions == 0 || p.id != 0 && p.name == "" {
 		return nil, errNoExtensions
 	}
-	x := &Extensions{p: p, h: h, agents: map[string]*agent{}, views: map[int]*View{}}
+	x := &Extensions{
+		p: p, h: h, agents: map[string]*agent{}, views: map[int]*View{},
+		menus: map[string]menu{}, notes: map[string]map[string]*Notification{}, met: map[string]bool{},
+	}
 	x.ctx, x.cancel = context.WithCancel(context.Background())
 	if !p.extensions.CompareAndSwap(nil, x) {
 		x.cancel()
@@ -182,17 +201,29 @@ func (x *Extensions) sync(ctx context.Context) error {
 		return err
 	}
 	var gone []*agent
+	var notes []*Notification // of extensions that are not there any more
 	x.mu.Lock()
 	for id, a := range x.agents {
 		if !slices.Contains(ids, id) || a.gone() {
 			delete(x.agents, id)
 			gone = append(gone, a)
+			if !slices.Contains(ids, id) {
+				delete(x.menus, id)
+				delete(x.met, id)
+				notes = slices.AppendSeq(notes, maps.Values(x.notes[id]))
+				delete(x.notes, id)
+			}
 		}
 	}
 	ids = slices.DeleteFunc(ids, func(id string) bool { return x.agents[id] != nil })
 	x.mu.Unlock()
 	for _, a := range gone {
 		_ = a.v.Close()
+	}
+	if x.h.CloseNotification != nil {
+		for _, n := range notes {
+			x.h.CloseNotification(n)
+		}
 	}
 
 	errs := make([]error, len(ids))
@@ -383,6 +414,8 @@ type Action struct {
 	BadgeColor     [4]uint8 `json:"color"`
 	BadgeTextColor [4]uint8 `json:"textColor"`
 	Icon           []byte   `json:"icon"` // a PNG, or empty
+	// Panel is set if a click opens the extension's side panel, not Popup.
+	Panel bool `json:"panel"`
 }
 
 // Actions are the buttons for the toolbar while tab is shown, by the names of the
@@ -404,11 +437,13 @@ func (x *Extensions) Actions(ctx context.Context, tab *View) ([]Action, error) {
 	var wg sync.WaitGroup
 	for i, a := range agents {
 		wg.Go(func() {
-			actions[i].Extension = a.id
 			// One that has just been removed has none.
-			if err := a.v.Eval(ctx, fmt.Sprintf(`ggcef.action(%d)`, id), &actions[i]); err != nil && !a.gone() {
+			now, err := a.action(ctx, id)
+			if err != nil && !a.gone() {
 				errs[i] = err
 			}
+			now.Extension = a.id
+			actions[i] = now
 		})
 	}
 	wg.Wait()
@@ -423,6 +458,8 @@ func (x *Extensions) Actions(ctx context.Context, tab *View) ([]Action, error) {
 // the page to show in a popup, if the action has one: a view of it best has
 // ViewOptions.Fit. An action that is disabled does nothing.
 //
+// One that is to open the extension's side panel does so by the ExtensionHandler.
+//
 // It lets an extension with the activeTab permission see the tab's address and title
 // until the tab goes to another page. Its scripts it can not run there.
 func (x *Extensions) Click(ctx context.Context, extension string, tab *View) (popup string, err error) {
@@ -436,27 +473,23 @@ func (x *Extensions) Click(ctx context.Context, extension string, tab *View) (po
 	if a == nil || !a.about.Action {
 		return "", fmt.Errorf("ggcef: no extension %q with an action", extension)
 	}
-	var now Action
-	if err := a.v.Eval(ctx, fmt.Sprintf(`ggcef.action(%d)`, id), &now); err != nil {
+	now, err := a.action(ctx, id)
+	if err != nil || !now.Enabled {
 		return "", err
 	}
-	if !now.Enabled {
-		return "", nil
+	if now.Panel {
+		x.mu.Lock()
+		a.grant(id)
+		x.mu.Unlock()
+		return "", x.openPanel(ctx, a, tab)
 	}
-	if now.Popup == "" {
-		if err := a.wake(ctx); err != nil {
-			return "", err
-		}
+	if now.Popup != "" {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		a.grant(id)
+		return now.Popup, nil
 	}
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if a.about.ActiveTab && x.views[id] == tab {
-		a.granted[id] = true
-	}
-	if now.Popup == "" {
-		a.post("emit", event{Event: "clicked", Tab: id})
-	}
-	return now.Popup, nil
+	return "", a.invoke(ctx, id, event{Event: "clicked", Tab: id})
 }
 
 // ---- what extensions ask ----
@@ -500,6 +533,44 @@ func (x *Extensions) do(a *agent, r asking) (any, error) {
 		return nil, err
 	}
 	switch r.Method {
+	case "menuCreate", "menuUpdate", "menuRemove", "menuRemoveAll":
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		m := x.menus[a.id]
+		err := m.change(r.Method, r.Params)
+		x.menus[a.id] = m
+		return nil, err
+	case "menuHas":
+		var p struct{ ID json.RawMessage }
+		if err := json.Unmarshal(r.Params, &p); err != nil {
+			return nil, err
+		}
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return x.menus[a.id].find(p.ID) != nil, nil
+	case "notify", "renotify", "unnotify", "notes":
+		return x.notify(a, r.Method, r.Params)
+	case "mayNotify":
+		return x.h.Notify != nil, nil
+	case "openPanel", "closePanel":
+		v := x.view(p.Tab)
+		if p.Tab == 0 {
+			v = x.shown()
+		}
+		if v == nil {
+			return nil, noTab(p.Tab)
+		}
+		if r.Method == "openPanel" {
+			return nil, x.openPanel(x.ctx, a, v)
+		}
+		return nil, x.closePanel(x.ctx, a, v)
+	case "installed":
+		return a.installed, nil
+	case "proxied":
+		return x.p.proxied.Load(), nil
+	case "proxySet":
+		go x.logInAhead()
+		return nil, nil
 	case "state":
 		return x.state(a), nil
 	case "changed":
@@ -572,6 +643,13 @@ func (x *Extensions) change(method string, v *View, index, nth int) error {
 		}
 		return x.h.CloseTab(x.ctx, v)
 	}
+}
+
+// shown is the tab that is, or nil.
+func (x *Extensions) shown() *View {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.views[x.active]
 }
 
 func (x *Extensions) view(id int) *View {

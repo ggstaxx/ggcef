@@ -53,11 +53,15 @@ type window struct {
 	tabs  Tabs
 	extra []*View // windows that are not of tabs
 	slow  bool    // tells of a tab only once its page is there
+
+	popups         []string // whose were to be opened
+	panels         []SidePanel
+	notes, unnoted chan *Notification
 }
 
 func openWindow(ctx context.Context, t *testing.T, p *Profile) *window {
 	t.Helper()
-	w := &window{p: p}
+	w := &window{p: p, notes: make(chan *Notification, 32), unnoted: make(chan *Notification, 32)}
 	w.mu.Lock() // until x is there
 	defer w.mu.Unlock()
 	x, err := p.StartExtensions(ctx, ExtensionHandler{
@@ -113,6 +117,20 @@ func openWindow(ctx context.Context, t *testing.T, p *Profile) *window {
 			}
 			return v.Close()
 		},
+		OpenPopup: func(_ context.Context, extension string) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.popups = append(w.popups, extension)
+			return nil
+		},
+		OpenSidePanel: func(_ context.Context, p SidePanel) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.panels = append(w.panels, p)
+			return nil
+		},
+		Notify:            func(n *Notification) { w.notes <- n },
+		CloseNotification: func(n *Notification) { w.unnoted <- n },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -161,17 +179,6 @@ func (w *window) agent(ctx context.Context, t *testing.T, name string) *agent {
 	}
 	t.Fatalf("no agent of %s", name)
 	return nil
-}
-
-// evalWorker runs JavaScript in the worker of an extension.
-func (a *agent) evalWorker(ctx context.Context, js string, result any) error {
-	if err := a.wake(ctx); err != nil {
-		return err
-	}
-	a.mu.Lock()
-	worker := a.worker
-	a.mu.Unlock()
-	return a.v.evalSession(ctx, worker, js, result)
 }
 
 // want has the worker give a value, or come to it.

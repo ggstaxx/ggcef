@@ -1,11 +1,11 @@
-function () {
+async function () {
   "use strict";
   // Runs in a hidden page of an extension: its agent. It carries what the extension's
   // worker and pages ask to the host and what happens to them, and tells the
   // host of the extension's action. A channel is of one origin, so what comes
   // through it is the extension's.
   const channel = new BroadcastChannel("ggcef");
-  const { action, permissions, runtime } = chrome;
+  const { action, permissions, proxy, runtime, sidePanel } = chrome;
   const manifest = runtime.getManifest();
   const icons = new Map(); // that setIcon has set: tab id, or 0 for all -> picture
   const send = (m) => ggcefHost(JSON.stringify(m));
@@ -26,6 +26,12 @@ function () {
           data.method = "changed";
           data.params = {};
           break;
+        case "notify":
+        case "renotify": {
+          const { note } = data.params;
+          for (const picture of ["icon", "image"]) if (note[picture]) note[picture] = await base64(note[picture]);
+          break;
+        }
         case "capture":
           if (!(await permissions.contains({ origins: ["<all_urls>"] })))
             throw new Error("Either the '<all_urls>' or 'activeTab' permission is required.");
@@ -53,11 +59,30 @@ function () {
     }
   };
 
+  // Which command has its keys, for two extensions can want the same, is Chromium's to say.
+  const { os } = await runtime.getPlatformInfo();
+  const wanted = manifest.commands ?? {};
+  const keys = (of) => (typeof of === "string" ? of : of?.[{ win: "windows", cros: "chromeos" }[os] ?? os] ?? of?.default ?? "");
+  const commands = !chrome.commands ? [] : (await chrome.commands.getAll()).map(({ name, description, shortcut }) => ({
+    name, description, key: shortcut && keys(wanted[name]?.suggested_key), global: !!wanted[name]?.global,
+  }));
+
   globalThis.ggcef = {
     about: {
+      name: manifest.name, version: manifest.version,
       worker: !!manifest.background?.service_worker,
       action: !!manifest.action,
       activeTab: manifest.permissions?.includes("activeTab") ?? false,
+      login: !!chrome.webRequest,
+      proxy: !!proxy,
+      mac: os === "mac",
+      commands,
+    },
+    async panel(tabId) {
+      if (!sidePanel) return {};
+      const [all, one] = await Promise.all([sidePanel.getOptions({}), sidePanel.getOptions({ tabId })]);
+      const is = { ...all, ...one };
+      return { url: is.enabled && is.path ? runtime.getURL(is.path) : "", own: one.path !== undefined && one.path !== all.path };
     },
     reply: (m) => channel.postMessage(m),
     emit(e) {
@@ -68,12 +93,13 @@ function () {
     navigated: (tab) => void icons.delete(tab),
     async action(tabId) {
       const of = { tabId };
-      const [title, badge, color, textColor, popup, enabled] = await Promise.all([
+      const [title, badge, color, textColor, popup, enabled, panel] = await Promise.all([
         action.getTitle(of), action.getBadgeText(of), action.getBadgeBackgroundColor(of), action.getBadgeTextColor(of),
         action.getPopup(of), action.isEnabled(tabId),
+        sidePanel?.getPanelBehavior().then((b) => !!b.openPanelOnActionClick) ?? false,
       ]);
       return {
-        name: manifest.name, title, color, textColor, popup, enabled,
+        name: manifest.name, title, color, textColor, popup, enabled, panel,
         badge: badge.startsWith("<<") ? "" : badge, // the count of declarativeNetRequest, which is not told
         icon: icons.get(tabId) ?? icons.get(0) ?? await (own ??= ownIcon()),
       };

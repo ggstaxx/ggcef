@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -23,6 +24,7 @@ type Profile struct {
 	companionMu   sync.Mutex
 	companionView *View
 	extensions    atomic.Pointer[Extensions] // nil until StartExtensions
+	proxied       atomic.Bool                // there is a Proxy, which extensions are to leave alone
 }
 
 // ProfileOptions are a new profile's.
@@ -38,6 +40,9 @@ type ProfileOptions struct {
 // Proxy is a server everything goes through, also what is asked of this
 // computer (localhost, 127.0.0.1), which a proxy usually is not. WebRTC, which
 // has a way of its own, is without it.
+//
+// Extensions are told that they can not change it, as where an administrator has set
+// one. Those of a VPN work in a profile without a Proxy.
 type Proxy struct {
 	URL string // http, https or socks5, a host and a port
 	// Username and Password are for a proxy that asks for them. One of socks5
@@ -92,6 +97,7 @@ func (p *Process) NewProfile(ctx context.Context, o ProfileOptions) (*Profile, e
 		return nil, err
 	}
 	pr := &Profile{p: p, name: o.Name}
+	pr.proxied.Store(proxy != nil)
 	params := map[string]any{"proxy": proxy}
 	if o.Name != "" {
 		if !profileName.MatchString(o.Name) {
@@ -120,7 +126,15 @@ func (p *Process) NewProfile(ctx context.Context, o ProfileOptions) (*Profile, e
 	}
 	p.mu.Unlock()
 	params["profile"] = pr.id
-	if err := p.call(ctx, 0, "create_profile", params); err != nil {
+	err = p.call(ctx, 0, "create_profile", params)
+	if proxyTaken(err) {
+		// It was open without a Proxy before, and only what is open can be changed.
+		params["proxy"] = nil
+		if err = p.call(ctx, 0, "create_profile", params); err == nil {
+			err = pr.SetProxy(ctx, o.Proxy)
+		}
+	}
+	if err != nil {
 		// It may still have been made, if only ctx ended.
 		_ = p.post(0, "close_profile", map[string]any{"profile": pr.id})
 		pr.forget()
@@ -136,8 +150,53 @@ func (pr *Profile) SetProxy(ctx context.Context, proxy *Proxy) error {
 	if err != nil {
 		return err
 	}
-	return pr.p.call(ctx, 0, "set_proxy", map[string]any{"profile": pr.id, "proxy": params})
+	was := pr.proxied.Swap(proxy != nil) // no extension sets one from here on
+	set := func() error {
+		return pr.p.call(ctx, 0, "set_proxy", map[string]any{"profile": pr.id, "proxy": params})
+	}
+	err = set()
+	if proxyTaken(err) {
+		if err = pr.takeProxyBack(ctx); err == nil {
+			err = set()
+		}
+	}
+	if err != nil {
+		pr.proxied.Store(was)
+	}
+	return err
 }
+
+// proxyTaken is of a proxy that can not be set, for an extension has set one.
+func proxyTaken(err error) bool { return err != nil && strings.Contains(err.Error(), "ProxyTaken") }
+
+// takeProxyBack has every extension let go of the proxy it has set, which nobody else can
+// do.
+func (pr *Profile) takeProxyBack(ctx context.Context) error {
+	c, err := pr.companion(ctx)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	if err := c.Eval(ctx, `chrome.management.getAll().then(all => all.filter(e =>
+		e.enabled && e.permissions.some(p => p === "proxy" || p === "privacy")).map(e => e.id))`, &ids); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		v, err := pr.hiddenPage(ctx, id+"/manifest.json", Handler{})
+		if err != nil {
+			return err
+		}
+		err = v.Eval(ctx, letGoOfProxy, nil)
+		_ = v.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// letGoOfProxy is for a page of an extension.
+const letGoOfProxy = `Promise.all([chrome.proxy?.settings, chrome.privacy?.network?.webRTCIPHandlingPolicy].map(s => s?.clear({}))).then(() => 0)`
 
 // Close closes the profile's views and then the profile, and returns once all of it is
 // on disk and can be opened again. On Windows that is mostly within a second, but takes

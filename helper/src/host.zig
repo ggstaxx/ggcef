@@ -16,7 +16,7 @@ const PermissionState = @import("profile.zig").PermissionState;
 const own_id = @import("popups.zig").own_id;
 const c = api.c;
 
-pub const protocol_version = 9;
+pub const protocol_version = 10;
 
 pub const Host = struct {
     gpa: std.mem.Allocator,

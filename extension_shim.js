@@ -9,7 +9,8 @@ function () {
   if (location.protocol !== "chrome-extension:" || !chrome?.tabs || chrome.tabs.__ggcef) return;
   const { tabs, windows, action, runtime } = chrome;
   const own = tabs.getCurrent.bind(tabs);
-  Object.defineProperty(tabs, "__ggcef", { value: { own } });
+  const ours = { own }; // for the host to call
+  Object.defineProperty(tabs, "__ggcef", { value: ours });
   const WINDOW = 1; // the one of the tabs; another's id is that of its only tab
 
   // ---- the agent ----
@@ -42,15 +43,29 @@ function () {
       const callback = typeof args.at(-1) === "function" ? args.pop() : undefined;
       const result = Promise.resolve().then(() => fn(...args));
       if (!callback) return result;
-      result.then(callback, (e) => {
-        Object.defineProperty(runtime, "lastError", { value: { message: e.message }, configurable: true });
-        try {
-          callback();
-        } finally {
-          delete runtime.lastError;
-        }
-      });
+      settled(result, callback);
     };
+  };
+  const settled = (result, callback, onlyErrors) => void result.then(onlyErrors ? () => {} : callback, (e) => {
+    Object.defineProperty(runtime, "lastError", { value: { message: e.message }, configurable: true });
+    try {
+      callback();
+    } finally {
+      delete runtime.lastError;
+    }
+  });
+
+  // Has those who listen to an event be in a list of ours. known hears of them first.
+  const listeners = (event, known) => {
+    const list = [];
+    event.addListener = (fn, ...how) => {
+      known?.(fn, ...how);
+      if (!list.some((l) => l.fn === fn)) list.push({ fn, how });
+    };
+    event.removeListener = (fn) => void list.splice(0, list.length, ...list.filter((l) => l.fn !== fn));
+    event.hasListener = (fn) => list.some((l) => l.fn === fn);
+    event.hasListeners = () => list.length > 0;
+    return list;
   };
 
   // ---- tabs ----
@@ -252,6 +267,158 @@ function () {
     if (action.getUserSettings) define(action, "getUserSettings", () => async () => ({ isOnToolbar: true }));
   }
 
+  // ---- the installation ----
+
+  // Chromium tells of one each time it starts, or did so before this was here. The host
+  // knows what it is.
+  if (runtime.onInstalled && !globalThis.document) {
+    const native = runtime.onInstalled.addListener.bind(runtime.onInstalled);
+    const told = listeners(runtime.onInstalled);
+    let done = false;
+    const installed = async (details) => {
+      if (done) return;
+      done = true;
+      details = (await ask("installed")) ?? details;
+      for (const { fn } of told) {
+        try {
+          fn(details);
+        } catch (e) {
+          console.error(e);
+        }
+      }
+    };
+    native((details) => {
+      if (details.reason === "install" || details.reason === "update") return installed(details);
+      for (const { fn } of told) fn(details);
+    });
+    ours.missed = () => void setTimeout(installed, 200); // or Chromium does tell this one
+  }
+
+  // ---- menus ----
+
+  const { contextMenus } = chrome;
+  if (contextMenus) {
+    // Chromium's own say what is wrong with an item. Its menu is not shown to anybody.
+    // Extensions wait for none of this, so both are told in the order of the calls.
+    let order = Promise.resolve();
+    const change = (name, tell) => {
+      const native = contextMenus[name].bind(contextMenus);
+      contextMenus[name] = (...args) => {
+        const callback = typeof args.at(-1) === "function" ? args.pop() : undefined;
+        let settle;
+        const known = new Promise((resolve) => (settle = resolve));
+        const result = native(...args, () => settle(runtime.lastError?.message)); // the id of one made
+        const done = order.then(async () => tell(await known, result, ...args));
+        order = done.catch(() => {});
+        if (name !== "create") return callback ? settled(done, callback) : done;
+        settled(done, callback ?? (() => console.error(`Unchecked runtime.lastError: ${runtime.lastError.message}`)), !callback);
+        return result;
+      };
+      return (...args) => new Promise((resolve, reject) => {
+        native(...args, () => (runtime.lastError ? reject(new Error(runtime.lastError.message)) : resolve()));
+      });
+    };
+    const plain = ({ onclick, ...props }) => props;
+    const and = (method, params) => async (error, _, ...args) => {
+      if (error) throw new Error(error);
+      await ask(method, params(...args));
+    };
+    change("update", and("menuUpdate", (id, props) => ({ id, props: plain(props) })));
+    change("removeAll", and("menuRemoveAll", () => ({})));
+    const remove = change("remove", and("menuRemove", (id) => ({ id })));
+    const create = change("create", async (error, id, props) => {
+      if (error) {
+        // One of a worker that ran before is there, but the host may not know it.
+        if (!error.includes("duplicate id") || (await ask("menuHas", { id }))) throw new Error(error);
+        await remove(id).catch(() => {}); // it went with its parent
+        await create(props);
+      }
+      await ask("menuCreate", { props: { ...plain(props), id } });
+    });
+  }
+
+  // ---- the side panel ----
+
+  const { sidePanel } = chrome;
+  if (sidePanel) {
+    for (const name of ["setOptions", "setPanelBehavior"]) define(sidePanel, name, (native) => async (o) => {
+      await native(o);
+      await ask("changed");
+    });
+    const which = (o) => ({ tab: o.tabId ?? (o.windowId > WINDOW ? o.windowId : 0) });
+    define(sidePanel, "open", () => async (o = {}) => {
+      if (o.tabId === undefined && o.windowId === undefined) throw new Error("At least one of `tabId` and `windowId` must be provided");
+      await ask("openPanel", which(o));
+    });
+    if (sidePanel.close) define(sidePanel, "close", () => async (o = {}) => void (await ask("closePanel", which(o))));
+  }
+
+  // ---- notifications ----
+
+  const { notifications } = chrome;
+  if (notifications) {
+    const picture = async (url) => {
+      if (!url) return undefined;
+      const bitmap = await createImageBitmap(await (await fetch(new URL(url, runtime.getURL("/")))).blob());
+      return png(bitmap);
+    };
+    const note = async (o) => {
+      const { iconUrl, imageUrl, appIconMaskUrl, buttons, type, eventTime, isClickable, ...rest } = o;
+      // One that can not be read, as an SVG in a worker, is left out.
+      const [icon, image] = await Promise.all([iconUrl, imageUrl].map((u) => picture(u).catch(() => undefined)));
+      return { ...rest, ...(icon && { icon }), ...(image && { image }), ...(buttons && { buttons: buttons.map((b) => b.title) }) };
+    };
+    define(notifications, "create", () => async (...args) => {
+      const o = args.pop();
+      const id = args[0] || crypto.randomUUID();
+      if (!o?.type || !o.iconUrl || o.title === undefined || o.message === undefined)
+        throw new Error("Some of the required properties are missing: type, iconUrl, title and message.");
+      await ask("notify", { id, note: await note(o) });
+      return id;
+    });
+    define(notifications, "update", () => async (id, o) => ask("renotify", { id, note: await note(o) }));
+    define(notifications, "clear", () => (id) => ask("unnotify", { id }));
+    define(notifications, "getAll", () => () => ask("notes"));
+    define(notifications, "getPermissionLevel", () => async () => ((await ask("mayNotify")) ? "granted" : "denied"));
+  }
+
+  // ---- proxies and logins ----
+
+  // What the host has set for the profile is not for an extension to change.
+  const { webRequest } = chrome;
+  for (const setting of [chrome.proxy?.settings, chrome.privacy?.network?.webRTCIPHandlingPolicy]) {
+    if (!setting) continue;
+    define(setting, "get", (native) => async (o) => {
+      const is = await native(o);
+      return (await ask("proxied")) ? { ...is, levelOfControl: "not_controllable" } : is;
+    });
+    define(setting, "set", (native) => async (o) => {
+      if (await ask("proxied")) throw new Error("The browser is managed: its proxy can not be changed.");
+      await native(o);
+      if (webRequest && setting === chrome.proxy.settings) await ask("proxySet");
+    });
+  }
+  // Chromium does not ask extensions for logins here. The host does.
+  if (webRequest?.onAuthRequired) {
+    const asked = listeners(webRequest.onAuthRequired, webRequest.onAuthRequired.addListener.bind(webRequest.onAuthRequired));
+    ours.login = async (d) => {
+      const url = d.url.replace(/^ws/, "http");
+      if (!asked.length || !(await chrome.permissions.contains({ origins: [url] }))) return {};
+      for (const { fn, how: [filter, extra = []] } of asked) {
+        if (filter?.urls?.length && !filter.urls.some((p) => pattern(p).test(url))) continue;
+        if (filter?.tabId >= 0 && filter.tabId !== d.tabId) continue;
+        try {
+          const answer = extra.includes("asyncBlocking") ? await new Promise((resolve) => fn(d, resolve)) : await fn(d);
+          if (answer?.cancel) return { cancel: true };
+          if (answer?.authCredentials) return { with: answer.authCredentials };
+        } catch (e) {
+          console.error(e);
+        }
+      }
+      return {};
+    };
+  }
+
   // ---- events ----
 
   // To the listeners in this worker or page, also those from before this ran.
@@ -284,6 +451,20 @@ function () {
       }
       case "clicked":
         return tell(action?.onClicked, async () => [await tab(e.tab)]);
+      case "menu":
+        return tell(contextMenus?.onClicked, async () => [e.info, ...(e.tab ? [await tab(e.tab)] : [])]);
+      case "command":
+        return tell(chrome.commands?.onCommand, async () => [e.name, await tab(e.tab)]);
+      case "panelOpened":
+      case "panelClosed":
+        return tell(e.event === "panelOpened" ? sidePanel?.onOpened : sidePanel?.onClosed,
+          () => [{ windowId: WINDOW, path: e.path, ...(e.tab && { tabId: e.tab }) }]);
+      case "noteClicked":
+        return tell(notifications?.onClicked, () => [e.id]);
+      case "noteButton":
+        return tell(notifications?.onButtonClicked, () => [e.id, e.button]);
+      case "noteClosed":
+        return tell(notifications?.onClosed, () => [e.id, e.byUser]);
     }
   };
 }

@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "ggcef vpn",
+  "version": "1.0",
+  "permissions": ["privacy", "proxy", "webRequest", "webRequestAuthProvider"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" }
+}

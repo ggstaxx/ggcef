@@ -728,6 +728,8 @@ func (v *View) event(name string, params json.RawMessage) {
 		v.askFileDialog(params)
 	case "context_menu":
 		v.askContextMenu(params)
+	case "login":
+		v.askLogin(params)
 	}
 }
 

@@ -450,6 +450,10 @@ pub const View = struct {
         pub fn answer(v: *View, p: struct { id: u32, yes: bool }) !void {
             try v.asks.answerDecision(p.id, p.yes);
         }
+        /// Logs in where a "login" asked to, or does not.
+        pub fn answer_login(v: *View, p: struct { id: u32, with: ?@import("asks.zig").Asks.Credentials = null }) !void {
+            try v.asks.answerLogin(p.id, p.with);
+        }
         pub fn answer_js_dialog(v: *View, p: struct { id: u32, yes: bool, text: []const u8 = "" }) !void {
             try v.prompts.answerDialog(p.id, p.yes, p.text);
         }

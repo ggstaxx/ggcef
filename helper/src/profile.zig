@@ -16,6 +16,29 @@ pub const Proxy = struct {
     server: []const u8,
     username: []const u8 = "",
     password: []const u8 = "",
+
+    /// Whether this is the server at host:port. An IPv6 address may be in brackets.
+    fn is(p: Proxy, host: []const u8, port: c_int) bool {
+        const at = std.mem.indexOf(u8, p.server, "://") orelse return false;
+        const colon = std.mem.lastIndexOfScalar(u8, p.server, ':') orelse return false;
+        if (colon < at + 3) return false;
+        const own_port = std.fmt.parseInt(c_int, p.server[colon + 1 ..], 10) catch return false;
+        return own_port == port and std.ascii.eqlIgnoreCase(bare(p.server[at + 3 .. colon]), bare(host));
+    }
+
+    fn bare(host: []const u8) []const u8 {
+        return std.mem.trimEnd(u8, std.mem.trimStart(u8, host, "["), "]");
+    }
+
+    test is {
+        const p: Proxy = .{ .server = "http://Proxy.test:8080" };
+        try std.testing.expect(p.is("proxy.test", 8080));
+        try std.testing.expect(!p.is("proxy.test", 8081));
+        try std.testing.expect(!p.is("test", 8080));
+        const six: Proxy = .{ .server = "https://[::1]:443" };
+        try std.testing.expect(six.is("::1", 443) and six.is("[::1]", 443) and !six.is("::2", 443));
+        try std.testing.expect(!(Proxy{ .server = "http://none" }).is("none", 80));
+    }
 };
 
 pub const PermissionState = enum { ask, allow, deny };
@@ -34,7 +57,7 @@ pub const Profile = struct {
 
     /// Guards the login, which is asked for on CEF's IO thread.
     mutex: thread.Mutex = .{},
-    login: ?struct { username: []const u8, password: []const u8 } = null,
+    login: ?Proxy = null,
 
     pub const Create = struct {
         profile: u32,
@@ -139,11 +162,13 @@ pub const Profile = struct {
 
     fn setLogin(p: *Profile, proxy: ?Proxy) !void {
         const gpa = p.host.gpa;
-        var next: @FieldType(Profile, "login") = null;
+        var next: ?Proxy = null;
         if (proxy) |x| if (x.username.len > 0) {
+            const server = try gpa.dupe(u8, x.server);
+            errdefer gpa.free(server);
             const username = try gpa.dupe(u8, x.username);
             errdefer gpa.free(username);
-            next = .{ .username = username, .password = try gpa.dupe(u8, x.password) };
+            next = .{ .server = server, .username = username, .password = try gpa.dupe(u8, x.password) };
         };
         p.mutex.lock();
         defer p.mutex.unlock();
@@ -153,18 +178,21 @@ pub const Profile = struct {
 
     fn freeLogin(p: *Profile) void {
         if (p.login) |l| {
+            p.host.gpa.free(l.server);
             p.host.gpa.free(l.username);
             p.host.gpa.free(l.password);
         }
         p.login = null;
     }
 
-    /// Answers the proxy's question who is there. Any thread. False if there is
-    /// no answer, and callback is the caller's still.
-    pub fn logIn(p: *Profile, callback: [*c]c.cef_auth_callback_t) bool {
+    /// Answers the question of the proxy at host:port who is there, if it is the
+    /// profile's own: an extension may have put another in its place. Any thread. False
+    /// if there is no answer, and callback is the caller's still.
+    pub fn logIn(p: *Profile, host: []const u8, port: c_int, callback: [*c]c.cef_auth_callback_t) bool {
         p.mutex.lock();
         defer p.mutex.unlock();
         const login = p.login orelse return false;
+        if (!login.is(host, port)) return false;
         var username = str.from(login.username);
         defer str.clear(&username);
         var password = str.from(login.password);
@@ -238,11 +266,13 @@ fn reportPopups(context: Context) !void {
 
 /// Has everything go through the proxy, or as the system has it without one.
 /// Chromium itself would leave out this computer's addresses, and send WebRTC's
-/// packets around it.
+/// packets around it. Nobody can change what an extension has set, which is then
+/// error.ProxyTaken. Without one it is the extension's to say.
 fn route(context: Context, server: ?[]const u8) !void {
     const s = server orelse {
-        try setPreference(context, "proxy", null);
-        return setPreference(context, "webrtc.ip_handling_policy", null);
+        setPreference(context, "proxy", null) catch {};
+        setPreference(context, "webrtc.ip_handling_policy", null) catch {};
+        return;
     };
     const dict = api.call("cef_dictionary_value_create", .{});
     inline for (.{ .{ "mode", "fixed_servers" }, .{ "server", s }, .{ "bypass_list", "<-loopback>" } }) |entry| {
@@ -258,11 +288,11 @@ fn route(context: Context, server: ?[]const u8) !void {
     var text = str.from("disable_non_proxied_udp");
     defer str.clear(&text);
     _ = policy.*.set_string.?(policy, &text);
-    setPreference(context, "webrtc.ip_handling_policy", policy) catch |e| {
+    setPreference(context, "webrtc.ip_handling_policy", policy) catch {
         ref.release(proxy);
-        return e;
+        return error.ProxyTaken;
     };
-    try setPreference(context, "proxy", proxy);
+    setPreference(context, "proxy", proxy) catch return error.ProxyTaken;
 }
 
 /// Sets a preference, or its default for null, and takes value.
