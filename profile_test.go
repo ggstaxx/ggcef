@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -397,11 +396,7 @@ func TestBadCertificates(t *testing.T) {
 }
 
 func TestExtensionsInProfiles(t *testing.T) {
-	dir, err := filepath.Abs("testdata/ext-probe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, p := startHelper(t, Options{Extensions: []string{dir}})
+	ctx, p := startHelper(t, Options{Extensions: testExtensions(t, probeDir)})
 	const probed = `document.documentElement.dataset.probe ? JSON.parse(document.documentElement.dataset.probe) : null`
 	open := func(pr *Profile, title string) (*View, probe) {
 		t.Helper()
@@ -411,19 +406,25 @@ func TestExtensionsInProfiles(t *testing.T) {
 		return v, got
 	}
 	names := []string{"one", "two"}
+	var of []*Extensions
 	var profiles []*Profile
 	var views []*View
 	var id string
 	for _, name := range names {
 		pr := newProfile(ctx, t, p, ProfileOptions{Name: name})
 		v, got := open(pr, name)
-		if err := pr.SetTabs(ctx, Tabs{Views: []*View{v}, Active: v}); err != nil {
+		x, err := pr.StartExtensions(ctx, ExtensionHandler{})
+		if err != nil {
 			t.Fatal(err)
 		}
+		if err := x.SetTabs(ctx, Tabs{Views: []*View{v}, Active: v}); err != nil {
+			t.Fatal(err)
+		}
+		of = append(of, x)
 		profiles, views, id = append(profiles, pr), append(views, v), got.ID
 	}
 	for i, pr := range profiles {
-		popup, err := pr.NewExtensionView(ctx, ViewOptions{URL: "chrome-extension://" + id + "/popup.html", Width: 100, Height: 100})
+		popup, err := pr.NewView(ctx, ViewOptions{URL: "chrome-extension://" + id + "/popup.html", Width: 100, Height: 100})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -435,7 +436,7 @@ func TestExtensionsInProfiles(t *testing.T) {
 			t.Errorf("the extension in %s sees %s, %v", names[i], raw, err)
 		}
 	}
-	if err := profiles[0].SetTabs(ctx, Tabs{Views: views}); err == nil {
+	if err := of[0].SetTabs(ctx, Tabs{Views: views}); err == nil {
 		t.Error("a profile took a tab of another")
 	}
 

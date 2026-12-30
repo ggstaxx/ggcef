@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"sync/atomic"
 )
 
 // Profile is what its views have in common and others do not see: cookies,
@@ -20,12 +21,7 @@ type Profile struct {
 
 	companionMu   sync.Mutex
 	companionView *View
-
-	tabsMu         sync.Mutex // serializes SetTabs; guards what follows
-	tabsScript     string
-	extensionViews []*extensionView
-	workers        map[string]string // DevTools target of a worker -> our session
-	workersOf      *View             // the companion the sessions are of
+	extensions    atomic.Pointer[Extensions] // nil until StartExtensions
 }
 
 // ProfileOptions are a new profile's.
@@ -144,6 +140,9 @@ func (pr *Profile) SetProxy(ctx context.Context, proxy *Proxy) error {
 func (pr *Profile) Close(ctx context.Context) error {
 	if pr.id == 0 {
 		return errors.New("ggcef: the default profile can not be closed")
+	}
+	if x := pr.extensions.Load(); x != nil {
+		x.cancel()
 	}
 	pr.p.mu.Lock()
 	var views []*View

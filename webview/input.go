@@ -80,6 +80,9 @@ func newNode(m *ggui.Mount, v *View) *node {
 }
 
 func (n *node) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
+	if fits := lc.Get(n.v.size); fits != (ggui.Size{}) {
+		c = ggui.Tight(c.Constrain(fits))
+	}
 	size := lc.Measure(n.page, c)
 	lc.Place(n.page, ggui.Pt(0, 0))
 	if r := lc.Get(n.v.popupAt); !r.Empty() {

@@ -139,7 +139,7 @@ type Process struct {
 	ended       bool
 
 	dataDir    string // absolute, or empty
-	extensions bool
+	extensions int    // how many it was given
 
 	done chan struct{} // closed when the helper has exited
 	err  error         // set before done closes
@@ -202,7 +202,7 @@ func Start(ctx context.Context, o Options) (*Process, error) {
 		return nil, fmt.Errorf("ggcef: start helper: %w", err)
 	}
 	p := &Process{
-		temp: temp, conn: conn, cmd: cmd, dataDir: o.DataDir, extensions: len(o.Extensions) > 0,
+		temp: temp, conn: conn, cmd: cmd, dataDir: o.DataDir, extensions: len(o.Extensions),
 		views: map[uint32]*View{}, profiles: map[string]*Profile{}, calls: map[uint64]chan reply{},
 		done: make(chan struct{}),
 	}

@@ -6,28 +6,95 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
+// ExtensionHandler does what extensions ask of the browser they believe to be in.
+// Each function runs on a goroutine of its own and may wait for the helper. ctx ends
+// with the profile. What there is no function for fails for the extension.
+type ExtensionHandler struct {
+	// OpenTab opens a view for chrome.tabs.create, chrome.windows.create and the
+	// options of an extension. If it is to be a tab, SetTabs comes before the
+	// return; one that is in no Tabs is a window of its own to extensions.
+	OpenTab func(ctx context.Context, t NewTab) (*View, error)
+	// ActivateTab shows a tab or window to the user. SetTabs tells of it.
+	ActivateTab func(ctx context.Context, v *View) error
+	// MoveTab puts a tab at an index, or at the end for -1. SetTabs tells of it.
+	MoveTab func(ctx context.Context, v *View, index int) error
+	// CloseTab closes one. Without it, View.RequestClose does.
+	CloseTab func(ctx context.Context, v *View) error
+	// OpenPopup shows the popup of the extension's action, as a click on it would.
+	OpenPopup func(ctx context.Context, extension string) error
+	// ActionsChanged says that Extensions.Actions may have other answers now.
+	ActionsChanged func()
+}
+
+// NewTab is a tab an extension wants.
+type NewTab struct {
+	Extension string // its id
+	URL       string // empty for what the host shows in a new tab
+	Active    bool   // whether to show it at once
+	Index     int    // where; -1 if the extension does not say
+	Opener    *View  // the tab it belongs to, if any
+	// Window is set for one that is to be a window.
+	Window *TabWindow
+}
+
+// TabWindow is of a window an extension wants.
+type TabWindow struct {
+	Type          string `json:"type"` // "normal" or, without the browser's own bars, "popup"
+	Width, Height int    // 0 if it does not say
+}
+
 // Tabs are what extensions are to see as the tabs of the one browser window of a
-// profile, in order. Chromium knows each off-screen view as a tab but, having no window
-// to put them in, answers chrome.tabs.query and chrome.windows with nothing.
+// profile, in order. Chromium knows each off-screen view as a tab but has no window
+// to put them in.
 type Tabs struct {
 	Views  []*View
 	Active *View
 }
 
+// Extensions are those of a profile, in a browser of the host's.
+type Extensions struct {
+	p      *Profile
+	h      ExtensionHandler
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	syncMu sync.Mutex // one sync at a time
+
+	mu      sync.Mutex
+	agents  map[string]*agent // by the extension's id
+	tabs    []int
+	active  int
+	windows []int         // tabs that are windows of their own
+	views   map[int]*View // of all of these
+	changed bool          // ActionsChanged is about to be called
+}
+
 //go:embed extension_shim.js
 var extensionShim string
+
+//go:embed extension_agent.js
+var extensionAgent string
 
 // The companion is an extension of our own, in the helper's app. CEF does not
 // say which tab id extensions know a view by (its browser identifier is not
 // it), but chrome.debugger pairs tab ids with DevTools targets, which it does.
-const companionID = "ghgcocmbbdaiondbpjkcgijciomhncpl"
+const (
+	companionID     = "ghgcocmbbdaiondbpjkcgijciomhncpl"
+	extensionScheme = "chrome-extension://"
+	// agentBinding is what the pages of ours call to reach us.
+	agentBinding = "ggcefHost"
+)
+
+var errNoExtensions = errors.New("ggcef: the helper was started without extensions")
 
 func companionDir(app string) string {
 	if runtime.GOOS == "darwin" {
@@ -36,304 +103,606 @@ func companionDir(app string) string {
 	return filepath.Join(app, "companion")
 }
 
-// companion is a hidden view of the companion's page.
-func (p *Profile) companion(ctx context.Context) (*View, error) {
-	p.companionMu.Lock()
-	defer p.companionMu.Unlock()
-	if v := p.companionView; v != nil {
+// StartExtensions gives the extensions of the profile a browser to work in: tabs,
+// once SetTabs has told of them, and a toolbar with their actions. It is for once,
+// before pages of extensions are opened, which are views as any other.
+//
+// The workers of extensions are kept running from then on, for DevTools is
+// attached to them.
+func (p *Profile) StartExtensions(ctx context.Context, h ExtensionHandler) (*Extensions, error) {
+	if p.p.extensions == 0 || p.id != 0 && p.name == "" {
+		return nil, errNoExtensions
+	}
+	x := &Extensions{p: p, h: h, agents: map[string]*agent{}, views: map[int]*View{}}
+	x.ctx, x.cancel = context.WithCancel(context.Background())
+	if !p.extensions.CompareAndSwap(nil, x) {
+		x.cancel()
+		return nil, errors.New("ggcef: the profile's extensions have been started")
+	}
+	if err := x.start(ctx); err != nil {
+		x.cancel()
+		p.extensions.Store(nil)
+		return nil, err
+	}
+	return x, nil
+}
+
+func (x *Extensions) start(ctx context.Context) error {
+	go func() {
 		select {
-		case <-v.Done():
-		default:
-			return v, nil
+		case <-x.p.p.done:
+			x.cancel()
+		case <-x.ctx.Done(): // by Profile.Close
 		}
-	}
-	var v *View // set before discovery is on, which is what brings the events
-	v, err := p.NewView(ctx, ViewOptions{
-		URL: "chrome-extension://" + companionID + "/page.html", Width: 1, Height: 1,
-		Handler: Handler{CDPEvent: func(method string, params json.RawMessage) {
-			var e struct {
-				TargetInfo workerTarget `json:"targetInfo"`
-			}
-			// One of another profile too, which setWorkers leaves alone.
-			if method == "Target.targetCreated" && json.Unmarshal(params, &e) == nil && e.TargetInfo.ofExtension() {
-				go p.workerStarted(v, "")
-			}
-		}, sessionEvent: func(session, method string) {
-			// A worker that was stopped starts again as the same target.
-			if method == "Runtime.executionContextCreated" {
-				go p.workerStarted(v, session)
-			}
-		}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	_ = v.SetHidden(true)
-	if err := v.CDP(ctx, "Target.setDiscoverTargets", map[string]any{"discover": true}, nil); err != nil {
-		_ = v.Close()
-		return nil, err
-	}
-	p.companionView = v
-	return v, nil
-}
-
-// TabID is the id extensions know the view by. The process needs to have been
-// started with extensions.
-func (v *View) TabID(ctx context.Context) (int, error) {
-	v.mu.Lock()
-	id := v.tabID
-	v.mu.Unlock()
-	if id != 0 {
-		return id, nil
-	}
-	if !v.p.extensions {
-		return 0, errors.New("ggcef: the helper was started without extensions")
-	}
-	var target struct {
-		TargetInfo struct {
-			TargetID string `json:"targetId"`
-		} `json:"targetInfo"`
-	}
-	if err := v.CDP(ctx, "Target.getTargetInfo", nil, &target); err != nil {
-		return 0, err
-	}
-	c, err := v.profile.companion(ctx)
-	if err != nil {
-		return 0, err
-	}
-	want, _ := json.Marshal(target.TargetInfo.TargetID)
-	// The page may still be loading, so chrome.debugger may not be there yet.
-	const poll = `(async () => {
-		for (let i = 0; i < 200 && !globalThis.chrome?.debugger; i++) await new Promise(r => setTimeout(r, 10));
-		return (await chrome.debugger.getTargets()).find(t => t.id === %s)?.tabId ?? 0;
-	})()`
+	}()
+	// Those on the command line are still being read, and one that can not be
+	// is never there.
+	patience := time.Now().Add(5 * time.Second)
 	for {
-		err = c.Eval(ctx, fmt.Sprintf(poll, want), &id)
-		// Evaluated in the blank page the companion's replaced.
-		if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "context") {
-			break
-		}
-	}
-	if err != nil {
-		return 0, err
-	}
-	if id == 0 {
-		return 0, errors.New("ggcef: the view has no tab id")
-	}
-	v.mu.Lock()
-	v.tabID = id
-	v.mu.Unlock()
-	return id, nil
-}
-
-func (p *Profile) script(ctx context.Context, t Tabs) (string, error) {
-	state := struct {
-		Tabs   []int `json:"tabs"`
-		Active int   `json:"active"`
-	}{Tabs: []int{}, Active: -1}
-	for _, v := range t.Views {
-		if v.profile != p {
-			return "", errors.New("ggcef: a tab is of another profile")
-		}
-		id, err := v.TabID(ctx)
+		ids, err := x.installed(ctx)
 		if err != nil {
-			return "", err
-		}
-		state.Tabs = append(state.Tabs, id)
-		if v == t.Active {
-			state.Active = id
-		}
-	}
-	if t.Active != nil && state.Active < 0 {
-		return "", errors.New("ggcef: the active view is not one of the tabs")
-	}
-	b, err := json.Marshal(state)
-	if err != nil {
-		return "", err
-	}
-	return "(" + extensionShim + ")(" + string(b) + ")", nil
-}
-
-// setWorker runs the shim in a worker. One that is only starting has no chrome
-// object yet, and does not run timers either, so the waiting is done here.
-func setWorker(ctx context.Context, c *View, session, script string) error {
-	for range 200 {
-		var ready bool
-		if err := c.evalSession(ctx, session, `!!globalThis.chrome?.tabs`, &ready); err != nil {
 			return err
 		}
-		if ready {
-			return c.evalSession(ctx, session, script, nil)
+		if len(ids) >= x.p.p.extensions || time.Now().After(patience) {
+			break
 		}
-		select {
-		case <-time.After(10 * time.Millisecond):
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := pause(ctx); err != nil {
+			return err
 		}
 	}
-	return errors.New("the worker has no chrome.tabs")
+	return x.sync(ctx)
 }
 
-// SetTabs says what the tabs are now. Extension views, and the workers of the
-// extensions, see the change. Call it when a tab opens, closes or is switched
-// to, and before NewExtensionView.
-//
-// It attaches DevTools to each worker, also to those that start later, which
-// keeps the worker running.
-func (p *Profile) SetTabs(ctx context.Context, tabs Tabs) error {
-	p.tabsMu.Lock()
-	defer p.tabsMu.Unlock()
-	script, err := p.script(ctx, tabs)
+func pause(ctx context.Context) error {
+	select {
+	case <-time.After(20 * time.Millisecond):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// installed are the ids of the extensions that are enabled.
+func (x *Extensions) installed(ctx context.Context) (ids []string, err error) {
+	c, err := x.p.companion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = c.Eval(ctx, `chrome.management.getAll().then(all =>
+		all.filter(e => e.enabled && e.type === "extension" && e.id !== chrome.runtime.id).map(e => e.id))`, &ids)
+	return ids, err
+}
+
+// sync gives each extension its agent.
+func (x *Extensions) sync(ctx context.Context) error {
+	x.syncMu.Lock()
+	defer x.syncMu.Unlock()
+	ids, err := x.installed(ctx)
 	if err != nil {
 		return err
 	}
-	c, err := p.companion(ctx)
-	if err != nil {
-		return err
-	}
-	p.tabsScript = script
-
-	var errs []error
-	p.extensionViews = slices.DeleteFunc(p.extensionViews, func(e *extensionView) bool {
-		select {
-		case <-e.v.Done():
-			return true
-		default:
-			errs = append(errs, e.set(ctx, script))
-			return false
+	var gone []*agent
+	x.mu.Lock()
+	for id, a := range x.agents {
+		if !slices.Contains(ids, id) || a.gone() {
+			delete(x.agents, id)
+			gone = append(gone, a)
 		}
-	})
-	return errors.Join(append(errs, p.setWorkers(ctx, c, true))...)
-}
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return x.agents[id] != nil })
+	x.mu.Unlock()
+	for _, a := range gone {
+		_ = a.v.Close()
+	}
 
-// workerTarget is what DevTools says of a target.
-type workerTarget struct {
-	TargetID string `json:"targetId"`
-	Type     string `json:"type"`
-	URL      string `json:"url"`
-	Context  string `json:"browserContextId"` // the profile
-}
-
-func (t workerTarget) ofExtension() bool {
-	return t.Type == "service_worker" && strings.HasPrefix(t.URL, "chrome-extension://")
-}
-
-// setWorkers tells the workers of extensions the tabs: all, or only those that
-// have not been told of any. The caller holds tabsMu.
-func (p *Profile) setWorkers(ctx context.Context, c *View, all bool) error {
-	if p.workersOf != c {
-		// The sessions were the old companion's.
-		p.workersOf, p.workers = c, nil
-	}
-	var own struct {
-		TargetInfo workerTarget `json:"targetInfo"`
-	}
-	if err := c.CDP(ctx, "Target.getTargetInfo", nil, &own); err != nil {
-		return err
-	}
-	var targets struct {
-		TargetInfos []workerTarget `json:"targetInfos"`
-	}
-	if err := c.CDP(ctx, "Target.getTargets", nil, &targets); err != nil {
-		return err
-	}
-	var errs []error
-	live := map[string]string{}
-	for _, t := range targets.TargetInfos {
-		if !t.ofExtension() || t.Context != own.TargetInfo.Context {
-			continue
-		}
-		session := p.workers[t.TargetID]
-		if session != "" && !all {
-			live[t.TargetID] = session
-			continue
-		}
-		if session == "" {
-			var s struct {
-				SessionID string `json:"sessionId"`
+	errs := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Go(func() {
+			if err := x.newAgent(ctx, id); err != nil {
+				errs[i] = fmt.Errorf("ggcef: extension %s: %w", id, err)
 			}
-			if err := c.CDP(ctx, "Target.attachToTarget", map[string]any{"targetId": t.TargetID, "flatten": true}, &s); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			session = s.SessionID
-			if err := c.cdpSession(ctx, session, "Runtime.enable", nil, nil); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-		}
-		if err := setWorker(ctx, c, session, p.tabsScript); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", t.URL, err))
-			continue // attached anew the next time
-		}
-		live[t.TargetID] = session
+		})
 	}
-	p.workers = live
+	wg.Wait()
+	x.actionsChanged()
 	return errors.Join(errs...)
 }
 
-// workerStarted tells a worker the tabs: that of a session, or without one those
-// that are new. One that is gone again before it was told needs nothing, so
-// there is no error to report.
-func (p *Profile) workerStarted(c *View, session string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// resync follows what has changed of the extensions. Nobody waits for it.
+func (x *Extensions) resync() {
+	ctx, cancel := context.WithTimeout(x.ctx, 30*time.Second)
 	defer cancel()
-	p.tabsMu.Lock()
-	defer p.tabsMu.Unlock()
-	switch {
-	case p.tabsScript == "":
-	case session == "":
-		_ = p.setWorkers(ctx, c, false)
-	default:
-		_ = setWorker(ctx, c, session, p.tabsScript)
-	}
+	_ = x.sync(ctx)
 }
 
-// extensionView is an open page of an extension.
-type extensionView struct {
-	v        *View
-	scriptID string // of the script a new document in it runs
-}
-
-func (e *extensionView) set(ctx context.Context, script string) error {
-	if e.scriptID != "" {
-		if err := e.v.CDP(ctx, "Page.removeScriptToEvaluateOnNewDocument", map[string]any{"identifier": e.scriptID}, nil); err != nil {
+// SetTabs says what the tabs are now, and extensions are told what is different.
+// Call it when a tab opens, closes, moves or is switched to.
+func (x *Extensions) SetTabs(ctx context.Context, t Tabs) error {
+	ids, active := make([]int, len(t.Views)), 0
+	for i, v := range t.Views {
+		if v.profile != x.p {
+			return errors.New("ggcef: a tab is of another profile")
+		}
+		id, err := v.TabID(ctx)
+		if err != nil {
 			return err
 		}
+		ids[i] = id
+		if v == t.Active {
+			active = id
+		}
 	}
-	var r struct {
-		Identifier string `json:"identifier"`
+	if t.Active != nil && active == 0 {
+		return errors.New("ggcef: the active view is not one of the tabs")
 	}
-	if err := e.v.CDP(ctx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": script}, &r); err != nil {
-		return err
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	events := changes(x.tabs, ids)
+	for _, id := range x.tabs {
+		delete(x.views, id)
 	}
-	e.scriptID = r.Identifier
-	return e.v.Eval(ctx, script, nil)
+	for i, id := range ids {
+		x.views[id] = t.Views[i]
+	}
+	x.windows = slices.DeleteFunc(x.windows, func(id int) bool { return slices.Contains(ids, id) })
+	wasActive := x.active
+	x.tabs, x.active = ids, active
+	for _, e := range events {
+		x.emit(e)
+		if e.Event == "created" {
+			x.emitPage(x.views[e.Tab], event{Tab: e.Tab})
+		}
+	}
+	if active != wasActive && active != 0 {
+		x.emit(event{Event: "activated", Tab: active})
+	}
+	return nil
 }
 
-// NewExtensionView opens a page of an extension, such as its popup or its
-// options, that sees the tabs of SetTabs.
-func (p *Profile) NewExtensionView(ctx context.Context, o ViewOptions) (*View, error) {
-	url := o.URL
-	o.URL = "" // the script has to be there before the page is
-	v, err := p.NewView(ctx, o)
+// changes are what makes the tabs now of those that were, one after the other.
+func changes(was, now []int) (events []event) {
+	at := slices.DeleteFunc(slices.Clone(was), func(id int) bool {
+		gone := !slices.Contains(now, id)
+		if gone {
+			events = append(events, event{Event: "removed", Tab: id})
+		}
+		return gone
+	})
+	to := 0
+	for _, id := range now {
+		if from := slices.Index(at, id); from >= 0 {
+			if from != to {
+				at = slices.Insert(slices.Delete(at, from, from+1), to, id)
+				events = append(events, event{Event: "moved", Tab: id, From: from, To: to})
+			}
+			to++
+		}
+	}
+	for i, id := range now {
+		if i == len(at) || at[i] != id {
+			at = slices.Insert(at, i, id)
+			events = append(events, event{Event: "created", Tab: id, To: i})
+		}
+	}
+	return events
+}
+
+// event is what the shim makes one of Chrome's of.
+type event struct {
+	Event  string `json:"event"`
+	Tab    int    `json:"tab"`
+	Window int    `json:"window,omitempty"` // of a tab that is a window of its own
+	From   int    `json:"from"`
+	To     int    `json:"to"`
+	Status string `json:"status,omitempty"`
+	URL    bool   `json:"url,omitempty"` // is another; what it is, is not for each extension to know
+	Title  bool   `json:"title,omitempty"`
+}
+
+// emit tells the extensions. The caller holds mu, which keeps events in order.
+func (x *Extensions) emit(e event) {
+	for _, a := range x.agents {
+		a.post("emit", e)
+	}
+}
+
+// emitPage tells what the page of a view that is new to extensions has come to. They
+// were not told while it did, and many wait for a tab they opened to be complete.
+func (x *Extensions) emitPage(v *View, e event) {
+	v.mu.Lock()
+	there, loading := v.url != "", v.loading
+	v.mu.Unlock()
+	if there {
+		e.Event, e.Status, e.URL, e.Title = "updated", status(loading), true, true
+		x.emit(e)
+	}
+}
+
+func status(loading bool) string {
+	if loading {
+		return "loading"
+	}
+	return "complete"
+}
+
+// viewEvent is told, on the reading goroutine, of what happened in a view.
+func (x *Extensions) viewEvent(v *View, e event) {
+	v.mu.Lock()
+	e.Tab = v.tabID
+	v.mu.Unlock()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if e.Tab == 0 || x.views[e.Tab] != v {
+		return
+	}
+	if slices.Contains(x.windows, e.Tab) {
+		e.Window = e.Tab
+	}
+	if e.Event == "committed" {
+		for _, a := range x.agents {
+			delete(a.granted, e.Tab)
+			a.post("navigated", e.Tab)
+		}
+		x.changedLocked()
+		return
+	}
+	x.emit(e)
+}
+
+func (x *Extensions) actionsChanged() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.changedLocked()
+}
+
+// changedLocked has ActionsChanged called, once for what comes together.
+func (x *Extensions) changedLocked() {
+	if x.h.ActionsChanged == nil || x.changed || x.ctx.Err() != nil {
+		return
+	}
+	x.changed = true
+	time.AfterFunc(10*time.Millisecond, func() {
+		x.mu.Lock()
+		x.changed = false
+		x.mu.Unlock()
+		x.h.ActionsChanged()
+	})
+}
+
+// Action is the button of an extension in the toolbar, as it is for one tab.
+type Action struct {
+	Extension string `json:"-"`     // its id
+	Name      string `json:"name"`  // the extension's
+	Title     string `json:"title"` // what to show when pointed at
+	Enabled   bool   `json:"enabled"`
+	Popup     string `json:"popup"` // the page a click opens; empty if the extension is told of it
+	Badge     string `json:"badge"` // a few letters over the icon
+	// BadgeColor and BadgeTextColor are red, green, blue and alpha. Without
+	// alpha the choice is the host's.
+	BadgeColor     [4]uint8 `json:"color"`
+	BadgeTextColor [4]uint8 `json:"textColor"`
+	Icon           []byte   `json:"icon"` // a PNG, or empty
+}
+
+// Actions are the buttons for the toolbar while tab is shown, by the names of the
+// extensions.
+func (x *Extensions) Actions(ctx context.Context, tab *View) ([]Action, error) {
+	id, err := tab.TabID(ctx)
 	if err != nil {
 		return nil, err
 	}
-	p.tabsMu.Lock()
-	defer p.tabsMu.Unlock()
-	e := &extensionView{v: v}
-	err = v.CDP(ctx, "Page.enable", nil, nil)
-	if err == nil && p.tabsScript != "" {
-		err = e.set(ctx, p.tabsScript)
+	x.mu.Lock()
+	var agents []*agent
+	for _, a := range x.agents {
+		if a.about.Action {
+			agents = append(agents, a)
+		}
 	}
-	if err == nil {
-		err = v.CDP(ctx, "Page.navigate", map[string]any{"url": url}, nil)
+	x.mu.Unlock()
+	actions, errs := make([]Action, len(agents)), make([]error, len(agents))
+	var wg sync.WaitGroup
+	for i, a := range agents {
+		wg.Go(func() {
+			actions[i].Extension = a.id
+			// One that has just been removed has none.
+			if err := a.v.Eval(ctx, fmt.Sprintf(`ggcef.action(%d)`, id), &actions[i]); err != nil && !a.gone() {
+				errs[i] = err
+			}
+		})
 	}
+	wg.Wait()
+	actions = slices.DeleteFunc(actions, func(a Action) bool { return a.Name == "" })
+	slices.SortFunc(actions, func(a, b Action) int {
+		return strings.Compare(a.Name+"\x00"+a.Extension, b.Name+"\x00"+b.Extension)
+	})
+	return actions, errors.Join(errs...)
+}
+
+// Click is the user's on the action of an extension while tab is shown. It returns
+// the page to show in a popup, if the action has one: a view of it best has
+// ViewOptions.Fit. An action that is disabled does nothing.
+//
+// It lets an extension with the activeTab permission see the tab's address and title
+// until the tab goes to another page. Its scripts it can not run there.
+func (x *Extensions) Click(ctx context.Context, extension string, tab *View) (popup string, err error) {
+	id, err := tab.TabID(ctx)
 	if err != nil {
-		_ = v.Close()
+		return "", err
+	}
+	x.mu.Lock()
+	a := x.agents[extension]
+	x.mu.Unlock()
+	if a == nil || !a.about.Action {
+		return "", fmt.Errorf("ggcef: no extension %q with an action", extension)
+	}
+	var now Action
+	if err := a.v.Eval(ctx, fmt.Sprintf(`ggcef.action(%d)`, id), &now); err != nil {
+		return "", err
+	}
+	if !now.Enabled {
+		return "", nil
+	}
+	if now.Popup == "" {
+		if err := a.wake(ctx); err != nil {
+			return "", err
+		}
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if a.about.ActiveTab && x.views[id] == tab {
+		a.granted[id] = true
+	}
+	if now.Popup == "" {
+		a.post("emit", event{Event: "clicked", Tab: id})
+	}
+	return now.Popup, nil
+}
+
+// ---- what extensions ask ----
+
+type asking struct {
+	From   string          `json:"from"`
+	ID     int             `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func (x *Extensions) answer(a *agent, r asking) {
+	reply := struct {
+		To     string `json:"to"`
+		ID     int    `json:"id"`
+		Result any    `json:"result,omitempty"`
+		Error  string `json:"error,omitempty"`
+	}{To: r.From, ID: r.ID}
+	var err error
+	if reply.Result, err = x.do(a, r); err != nil {
+		reply.Result, reply.Error = nil, strings.TrimPrefix(err.Error(), "ggcef: ")
+	}
+	a.post("reply", reply)
+}
+
+var errUnsupported = errors.New("the browser does not support this")
+
+func (x *Extensions) do(a *agent, r asking) (any, error) {
+	var p struct {
+		URL     string
+		Active  bool
+		Index   int
+		Opener  int
+		Window  json.RawMessage
+		Tab     int
+		Tabs    []int
+		Format  string
+		Quality int
+	}
+	if err := json.Unmarshal(r.Params, &p); err != nil {
 		return nil, err
 	}
-	p.extensionViews = append(p.extensionViews, e)
-	return v, nil
+	switch r.Method {
+	case "state":
+		return x.state(a), nil
+	case "changed":
+		x.actionsChanged()
+		return nil, nil
+	case "create":
+		t := NewTab{Extension: a.id, URL: p.URL, Active: p.Active, Index: p.Index, Opener: x.view(p.Opener)}
+		if len(p.Window) > 0 {
+			if err := json.Unmarshal(p.Window, &t.Window); err != nil {
+				return nil, err
+			}
+		}
+		return x.open(t)
+	case "duplicate":
+		v := x.view(p.Tab)
+		if v == nil {
+			return nil, noTab(p.Tab)
+		}
+		address, _ := v.shows()
+		return x.open(NewTab{Extension: a.id, URL: address, Active: true, Index: -1, Opener: v})
+	case "openPopup":
+		if x.h.OpenPopup == nil {
+			return nil, errUnsupported
+		}
+		return nil, x.h.OpenPopup(x.ctx, a.id)
+	case "capture":
+		return x.capture(p.Window, p.Format, p.Quality)
+	case "prepare", "activate":
+		p.Tabs = []int{p.Tab}
+	case "move", "remove":
+	default:
+		return nil, errUnsupported
+	}
+	views := make([]*View, len(p.Tabs))
+	for i, id := range p.Tabs {
+		if views[i] = x.view(id); views[i] == nil {
+			return nil, noTab(id)
+		}
+	}
+	for i, v := range views {
+		if err := x.change(r.Method, v, p.Index, i); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func noTab(id int) error { return fmt.Errorf("No tab with id: %d.", id) } //nolint:staticcheck // Chrome's words
+
+func (x *Extensions) change(method string, v *View, index, nth int) error {
+	switch method {
+	case "prepare":
+		return v.shimmedFirst(x.ctx)
+	case "activate":
+		if x.h.ActivateTab == nil {
+			return errUnsupported
+		}
+		return x.h.ActivateTab(x.ctx, v)
+	case "move":
+		if x.h.MoveTab == nil {
+			return errUnsupported
+		}
+		if index >= 0 {
+			index += nth
+		}
+		return x.h.MoveTab(x.ctx, v, index)
+	default:
+		if x.h.CloseTab == nil {
+			return v.RequestClose()
+		}
+		return x.h.CloseTab(x.ctx, v)
+	}
+}
+
+func (x *Extensions) view(id int) *View {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.views[id]
+}
+
+type page struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+}
+
+type state struct {
+	Tabs    []int        `json:"tabs"`
+	Active  *int         `json:"active"`
+	Windows []int        `json:"windows"`
+	Granted map[int]page `json:"granted"`
+}
+
+func (x *Extensions) state(a *agent) state {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	s := state{Tabs: slices.Clone(x.tabs), Windows: slices.Clone(x.windows), Granted: map[int]page{}}
+	if s.Tabs == nil {
+		s.Tabs = []int{}
+	}
+	if s.Windows == nil {
+		s.Windows = []int{}
+	}
+	if x.active != 0 {
+		active := x.active
+		s.Active = &active
+	}
+	for id := range a.granted {
+		if v := x.views[id]; v != nil {
+			address, title := v.shows()
+			s.Granted[id] = page{address, title}
+		}
+	}
+	return s
+}
+
+// open has the host open a tab, and returns its id.
+func (x *Extensions) open(t NewTab) (int, error) {
+	if x.h.OpenTab == nil {
+		return 0, errUnsupported
+	}
+	if !mayOpen(t.URL) {
+		return 0, fmt.Errorf("Illegal URL: %q.", t.URL) //nolint:staticcheck // Chrome's words
+	}
+	v, err := x.h.OpenTab(x.ctx, t)
+	if err != nil {
+		return 0, err
+	}
+	if v == nil || v.profile != x.p {
+		return 0, errors.New("ggcef: OpenTab opened no view of the profile")
+	}
+	id, err := v.TabID(x.ctx)
+	if err != nil {
+		return 0, err
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !slices.Contains(x.tabs, id) && !slices.Contains(x.windows, id) {
+		x.windows = append(x.windows, id)
+		x.views[id] = v
+		x.emit(event{Event: "created", Tab: id, Window: id})
+		x.emitPage(v, event{Tab: id, Window: id})
+		go x.untilClosed(v, id)
+	}
+	return id, nil
+}
+
+// untilClosed forgets a view that was a window of its own.
+func (x *Extensions) untilClosed(v *View, id int) {
+	<-v.Done()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if i := slices.Index(x.windows, id); i >= 0 { // it did not become a tab
+		x.windows = slices.Delete(x.windows, i, i+1)
+		delete(x.views, id)
+		x.emit(event{Event: "removed", Tab: id, Window: id})
+	}
+}
+
+// mayOpen is whether an extension may have a tab show this address. Files are for
+// the user to open, and Chromium's own pages can end the browser.
+func mayOpen(address string) bool {
+	if address == "" || address == "about:blank" {
+		return true
+	}
+	u, err := url.Parse(address)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "http", "https", "chrome-extension", "data":
+		return true
+	case "blob":
+		return strings.HasPrefix(u.Opaque, extensionScheme) || strings.HasPrefix(u.Opaque, "http")
+	}
+	return false
+}
+
+// capture is a picture of the tab shown in a window, as a data URL.
+func (x *Extensions) capture(window json.RawMessage, format string, quality int) (string, error) {
+	var id int
+	if err := json.Unmarshal(window, &id); err != nil {
+		return "", err
+	}
+	x.mu.Lock()
+	if !slices.Contains(x.windows, id) {
+		id = x.active
+	}
+	v := x.views[id]
+	x.mu.Unlock()
+	if v == nil {
+		return "", errors.New("No active tab.") //nolint:staticcheck // Chrome's words
+	}
+	params := map[string]any{"format": format}
+	if format == "jpeg" {
+		params["quality"] = quality
+	}
+	var shot struct {
+		Data string `json:"data"`
+	}
+	ctx, cancel := context.WithTimeout(x.ctx, 10*time.Second)
+	defer cancel()
+	if err := v.CDP(ctx, "Page.captureScreenshot", params, &shot); err != nil {
+		return "", err
+	}
+	return "data:image/" + format + ";base64," + shot.Data, nil
 }

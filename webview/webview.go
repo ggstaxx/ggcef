@@ -29,6 +29,7 @@ type View struct {
 	cursor  *ggui.StateValue[ggui.CursorShape]
 	popupAt *ggui.StateValue[ggui.Rect] // in the view; empty for no popup
 	menuOn  *ggui.StateValue[bool]
+	size    *ggui.StateValue[ggui.Size] // what the page wants; empty for all there is
 
 	mu          sync.Mutex
 	scale       float64
@@ -38,6 +39,7 @@ type View struct {
 	now         struct { // what the states above are to become
 		cursor  ggui.CursorShape
 		popupAt ggui.Rect
+		size    ggui.Size // of a view with a Fit
 	}
 	visible bool
 	prompts []*prompt
@@ -91,13 +93,20 @@ func prepare(o *ggcef.ViewOptions) *View {
 		cursor:  ggui.State(ggui.CursorShapeDefault),
 		popupAt: ggui.State(ggui.Rect{}),
 		menuOn:  ggui.State(false),
+		size:    ggui.State(ggui.Size{}),
+	}
+	if o.Fit != nil {
+		v.fitted(o.Fit.MinWidth, o.Fit.MinHeight)
+		o.Handler.Fitted = v.fitted
 	}
 	// FitNone, so that a page that is still being laid out for a new size is
 	// not stretched meanwhile.
 	v.page = ggui.NewTextureViewController(ggui.TextureViewConfig{Fit: ggui.FitNone, OnSlot: v.slot})
 	v.popup = ggui.NewTextureViewController(ggui.TextureViewConfig{Fit: ggui.FitNone})
 	o.Handler.Opened = func(view *ggcef.View) {
-		v.View = view
+		if v.View == nil { // Open has it already, and the widget may be shown
+			v.View = view
+		}
 		if v.app.Opened != nil {
 			v.app.Opened(view)
 		}
@@ -145,7 +154,8 @@ func (v *View) Close() error {
 	return err
 }
 
-// Widget shows the page in the room it is given, and takes the pointer, the
+// Widget shows the page in the room it is given, or as large as the page wants if the
+// view has a Fit, and takes the pointer, the
 // keys and the input method for it. Tab moves the focus within the page. The
 // application's shortcuts run ahead of the page, except those that edit text.
 func (v *View) Widget() ggui.Widget {
@@ -157,8 +167,13 @@ func (v *View) slot(s ggui.TextureSlot) {
 	if s.Pixels.X > 0 && s.Pixels.Y > 0 && s.Scale > 0 {
 		v.mu.Lock()
 		v.scale = s.Scale
+		fits := v.now.size
 		v.mu.Unlock()
-		_ = v.Resize(int(math.Ceil(float64(s.Pixels.X)/s.Scale)), int(math.Ceil(float64(s.Pixels.Y)/s.Scale)), s.Scale)
+		width, height := int(math.Ceil(float64(s.Pixels.X)/s.Scale)), int(math.Ceil(float64(s.Pixels.Y)/s.Scale))
+		if fits != (ggui.Size{}) {
+			width, height = int(fits.W), int(fits.H) // the page's to say
+		}
+		_ = v.Resize(width, height, s.Scale)
 	}
 	_ = v.SetHidden(!s.Visible)
 	v.mu.Lock()
@@ -256,6 +271,16 @@ func (v *View) popupHidden() {
 	}
 }
 
+func (v *View) fitted(width, height int) {
+	v.mu.Lock()
+	v.now.size = ggui.Sz(float64(width), float64(height))
+	v.mu.Unlock()
+	v.changed()
+	if v.app.Fitted != nil {
+		v.app.Fitted(width, height)
+	}
+}
+
 func (v *View) cursorChanged(c ggcef.CursorType) {
 	v.mu.Lock()
 	v.now.cursor = cursorShape(c)
@@ -300,6 +325,7 @@ func (v *View) changed() {
 		v.mu.Unlock()
 		u.Set(v.cursor, now.cursor)
 		u.Set(v.popupAt, now.popupAt)
+		u.Set(v.size, now.size)
 		n.showPrompt(u)
 	})
 }

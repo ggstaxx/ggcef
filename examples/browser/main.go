@@ -1,9 +1,10 @@
-// Command browser is a window with an address field and a page.
+// Command browser is a window with tabs, an address field and the buttons of extensions.
 //
 //	zig build && go run ./examples/browser https://example.com
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ggstaxx/ggcef"
@@ -66,40 +68,152 @@ func run(helper, data, extensions, url string) error {
 		_ = p.Close(ctx)
 	}()
 
-	b := &browser{
-		field: ggui.State(url), noBack: ggui.State(true), noForward: ggui.State(true), shown: ggui.State[*page](nil),
-		events: make(chan func(ggui.UI), 64),
-	}
-	first := &page{}
-	first.View, err = webview.New(ctx, p.Default, ggcef.ViewOptions{URL: url, Handler: b.handler(first)})
+	b, err := newBrowser(ctx, p.Default, len(o.Extensions) > 0)
 	if err != nil {
 		return err
 	}
-	b.events <- func(u ggui.UI) { b.open(u, first) }
+	if _, err := b.newTab(ctx, url, -1, true); err != nil {
+		return err
+	}
 	return ggui.NewApp(ggui.AppConfig{
 		ID: "io.github.ggstaxx.ggcef.browser", Title: "ggcef", Width: 1200, Height: 800, Resizable: true,
 	}, b.build).Run()
 }
 
-// browser shows one page. What a page opens is shown over it until it is closed.
+func newBrowser(ctx context.Context, profile *ggcef.Profile, extensions bool) (b *browser, err error) {
+	b = &browser{
+		profile: profile,
+		field:   ggui.State(""), noBack: ggui.State(true), noForward: ggui.State(true),
+		tabs: ggui.State(&tabRow{}), shown: ggui.State[*page](nil),
+		actions: ggui.State(&actionRow{}), popup: ggui.State[*page](nil), popupOpen: ggui.State(false),
+		events: make(chan func(ggui.UI), 64),
+	}
+	if extensions {
+		b.mu.Lock() // no tabs until there is something to tell of them
+		defer b.mu.Unlock()
+		b.extensions, err = profile.StartExtensions(ctx, b.extensionHandler())
+	}
+	return b, err
+}
+
+// browser is a window of tabs, and of the buttons of extensions.
 type browser struct {
+	profile    *ggcef.Profile
+	extensions *ggcef.Extensions // nil without any
+
+	mu     sync.Mutex // held while extensions are told of a change, for them to hear of one at a time
+	pages  []*page
+	active *page
+
+	// The UI goroutine's.
 	field             *ggui.StateValue[string]
 	noBack, noForward *ggui.StateValue[bool]
-	shown             *ggui.StateValue[*page] // the last of pages
-	pages             []*page
-	events            chan func(ggui.UI) // what the pages tell, until there is a window to do it in
+	tabs              *ggui.StateValue[*tabRow]
+	shown             *ggui.StateValue[*page]
+	actions           *ggui.StateValue[*actionRow]
+	popup             *ggui.StateValue[*page] // of an action
+	popupOpen         *ggui.StateValue[bool]
+	events            chan func(ggui.UI) // what is to be done there, until there is a window to do it in
 }
+
+// What a row shows. Another is made for each change.
+type (
+	tabRow struct {
+		pages []*page
+		shown *page
+	}
+	actionRow struct{ actions []ggcef.Action }
+)
 
 type page struct {
 	*webview.View
-	url     string
-	loading ggcef.Loading
+
+	// The UI goroutine's.
+	url, title string
+	loading    ggcef.Loading
+}
+
+// ---- tabs, on any goroutine but the UI's and that of a Handler ----
+
+func (b *browser) newTab(ctx context.Context, url string, index int, show bool) (*page, error) {
+	p := &page{url: url}
+	view, err := webview.New(ctx, b.profile, ggcef.ViewOptions{URL: url, Handler: b.handler(p)})
+	if err != nil {
+		return nil, err
+	}
+	p.View = view
+	b.put(p, index, show)
+	return p, nil
+}
+
+func (b *browser) put(p *page, index int, show bool) {
+	b.change(func() {
+		if index < 0 || index > len(b.pages) {
+			index = len(b.pages)
+		}
+		b.pages = slices.Insert(b.pages, index, p)
+		if show || b.active == nil {
+			b.active = p
+		}
+	})
+}
+
+// drop takes a tab away, whose neighbor is shown then.
+func (b *browser) drop(p *page) {
+	b.change(func() {
+		i := slices.Index(b.pages, p)
+		if i < 0 {
+			return
+		}
+		b.pages = slices.Delete(b.pages, i, i+1)
+		if b.active == p {
+			b.active = nil
+			if len(b.pages) > 0 {
+				b.active = b.pages[min(i, len(b.pages)-1)]
+			}
+		}
+	})
+	_ = p.Close()
+}
+
+// change has the window and the extensions follow what f does to the tabs.
+func (b *browser) change(f func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f()
+	pages, active := slices.Clone(b.pages), b.active
+	b.events <- func(u ggui.UI) {
+		u.Set(b.tabs, &tabRow{pages: pages})
+		if active != u.Peek(b.shown) {
+			u.Set(b.popupOpen, false)
+		}
+		u.Set(b.shown, active)
+		b.refresh(u)
+	}
+	if b.extensions == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t := ggcef.Tabs{}
+	for _, p := range pages {
+		t.Views = append(t.Views, p.View.View)
+	}
+	if active != nil {
+		t.Active = active.View.View
+	}
+	if err := b.extensions.SetTabs(ctx, t); err != nil {
+		log.Print(err)
+	}
+	b.showActions(ctx, active)
 }
 
 func (b *browser) handler(p *page) ggcef.Handler {
+	later := func(f func()) { b.events <- func(u ggui.UI) { f(); b.refresh(u) } }
 	return ggcef.Handler{
-		URL:     func(s string) { b.events <- func(u ggui.UI) { p.url = s; b.show(u) } },
-		Loading: func(l ggcef.Loading) { b.events <- func(u ggui.UI) { p.loading = l; b.show(u) } },
+		URL:     func(s string) { later(func() { p.url = s }) },
+		Title:   func(s string) { later(func() { p.title = s }) },
+		Loading: func(l ggcef.Loading) { later(func() { p.loading = l }) },
 		Popup: func(q *ggcef.Popup) {
 			opened := &page{url: q.URL}
 			view, err := webview.Open(q, ggcef.ViewOptions{Handler: b.handler(opened)})
@@ -108,41 +222,127 @@ func (b *browser) handler(p *page) ggcef.Handler {
 				return
 			}
 			opened.View = view
-			b.events <- func(u ggui.UI) { b.open(u, opened) }
+			go b.put(opened, -1, q.Disposition != ggcef.BackgroundTab)
 		},
-		Closed: func() { b.events <- func(u ggui.UI) { b.closed(u, p) } },
+		Closed: func() { go b.drop(p) },
 	}
 }
 
-func (b *browser) open(u ggui.UI, p *page) {
-	b.pages = append(b.pages, p)
-	b.show(u)
+// ---- extensions ----
+
+func (b *browser) extensionHandler() ggcef.ExtensionHandler {
+	find := func(v *ggcef.View) *page {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, p := range b.pages {
+			if p.View.View == v {
+				return p
+			}
+		}
+		return nil
+	}
+	return ggcef.ExtensionHandler{
+		OpenTab: func(ctx context.Context, t ggcef.NewTab) (*ggcef.View, error) {
+			p, err := b.newTab(ctx, cmp.Or(t.URL, "about:blank"), t.Index, t.Active)
+			if err != nil {
+				return nil, err
+			}
+			return p.View.View, nil
+		},
+		ActivateTab: func(_ context.Context, v *ggcef.View) error {
+			if p := find(v); p != nil {
+				b.change(func() { b.active = p })
+			}
+			return nil
+		},
+		MoveTab: func(_ context.Context, v *ggcef.View, index int) error {
+			if p := find(v); p != nil {
+				b.change(func() {
+					b.pages = slices.DeleteFunc(b.pages, func(q *page) bool { return p == q })
+					if index < 0 || index > len(b.pages) {
+						index = len(b.pages)
+					}
+					b.pages = slices.Insert(b.pages, index, p)
+				})
+			}
+			return nil
+		},
+		OpenPopup: func(ctx context.Context, extension string) error { return b.click(ctx, extension) },
+		ActionsChanged: func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.showActions(ctx, b.active)
+		},
+	}
 }
 
-func (b *browser) closed(u ggui.UI, p *page) {
-	b.pages = slices.DeleteFunc(b.pages, func(q *page) bool { return p == q })
-	b.show(u)
-	_ = p.Close()
-}
-
-func (b *browser) show(u ggui.UI) {
-	if len(b.pages) == 0 {
-		u.Set(b.shown, nil)
+// showActions has the buttons be those for p. The caller holds mu.
+func (b *browser) showActions(ctx context.Context, p *page) {
+	if p == nil || b.extensions == nil {
 		return
 	}
-	p := b.pages[len(b.pages)-1]
-	u.Set(b.shown, p)
-	u.Set(b.field, p.url)
-	u.Set(b.noBack, !p.loading.CanGoBack && len(b.pages) == 1)
-	u.Set(b.noForward, !p.loading.CanGoForward)
+	actions, err := b.extensions.Actions(ctx, p.View.View)
+	if err != nil {
+		log.Print(err)
+	}
+	b.events <- func(u ggui.UI) { u.Set(b.actions, &actionRow{actions}) }
 }
 
-// back goes back in the page, or to the one that opened it.
-func (b *browser) back(p *page) error {
-	if !p.loading.CanGoBack {
-		return p.RequestClose()
+// click is the user's on the button of an extension.
+func (b *browser) click(ctx context.Context, extension string) error {
+	b.mu.Lock()
+	p := b.active
+	b.mu.Unlock()
+	if p == nil {
+		return nil
 	}
-	return p.Back()
+	url, err := b.extensions.Click(ctx, extension, p.View.View)
+	if err != nil || url == "" {
+		return err
+	}
+	popup := &page{}
+	popup.View, err = webview.New(ctx, b.profile, ggcef.ViewOptions{
+		URL: url, Fit: &ggcef.Fit{MinWidth: 25, MinHeight: 25, MaxWidth: 800, MaxHeight: 600},
+		Handler: ggcef.Handler{Closed: func() {
+			b.events <- func(u ggui.UI) {
+				if u.Peek(b.popup) == popup {
+					u.Set(b.popupOpen, false)
+				}
+			}
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	b.events <- func(u ggui.UI) {
+		b.closePopup(u)
+		u.Set(b.popup, popup)
+		u.Set(b.popupOpen, true)
+	}
+	return nil
+}
+
+func (b *browser) closePopup(u ggui.UI) {
+	if p := u.Peek(b.popup); p != nil {
+		u.Set(b.popup, nil)
+		_ = p.Close()
+	}
+}
+
+// ---- the window ----
+
+// refresh has the bar follow the page shown.
+func (b *browser) refresh(u ggui.UI) {
+	p := u.Peek(b.shown)
+	u.Set(b.tabs, &tabRow{u.Peek(b.tabs).pages, p}) // for their titles
+	if p == nil {
+		return
+	}
+	u.Set(b.field, p.url)
+	u.Set(b.noBack, !p.loading.CanGoBack)
+	u.Set(b.noForward, !p.loading.CanGoForward)
 }
 
 func (b *browser) build(build ggui.Build) ggui.Widget {
@@ -159,20 +359,86 @@ func (b *browser) build(build ggui.Build) ggui.Widget {
 			}
 		}
 	}
+	tabs := at(b.tabs, func(t *tabRow) ggui.Widget {
+		var row []ggui.Widget
+		for _, p := range t.pages {
+			row = append(row, ui.Button(short(cmp.Or(p.title, p.url)), func(ggui.UI) {
+				go b.change(func() { b.active = p })
+			}).Ghost().Selected(p == t.shown), ui.Button("×", func(ggui.UI) { _ = p.RequestClose() }).Ghost())
+		}
+		row = append(row, ui.Button("+", func(ggui.UI) {
+			go func() {
+				if _, err := b.newTab(context.Background(), "about:blank", -1, true); err != nil {
+					log.Print(err)
+				}
+			}()
+		}).Ghost())
+		return widget.Row(row...).Space(2)
+	})
+	actions := at(b.actions, func(r *actionRow) ggui.Widget {
+		var row []ggui.Widget
+		for _, a := range r.actions {
+			row = append(row, ui.Tooltip(b.button(a), cmp.Or(a.Title, a.Name)))
+		}
+		return widget.Row(row...).Space(2)
+	})
+	popup := widget.Popup(actions, at(b.popup, func(p *page) ggui.Widget {
+		if p == nil {
+			return widget.Column()
+		}
+		return p.Widget()
+	})).BindOpen(b.popupOpen).Align(widget.PopupEnd).Modal(false)
+	popup.OnClose(func() { b.events <- b.closePopup })
 	return widget.Column(
+		widget.Box(tabs).Pad(8, 8, 0, 8),
 		widget.Box(widget.Row(
-			ui.Button("Back", with(b.back)).Outline().BindDisabled(b.noBack),
+			ui.Button("Back", with(func(p *page) error { return p.Back() })).Outline().BindDisabled(b.noBack),
 			ui.Button("Forward", with(func(p *page) error { return p.Forward() })).Outline().BindDisabled(b.noForward),
 			ui.Button("Reload", with(func(p *page) error { return p.Reload(false) })).Outline(),
 			widget.Expanded(ui.TextField(b.field).OnSubmit(func(s string) {
 				b.events <- with(func(p *page) error { return p.LoadURL(address(s)) })
 			})),
+			popup,
 		).Space(2)).Pad(8),
-		widget.Expanded(widget.Switcher(b.shown, func(p *page) ggui.Widget {
+		widget.Expanded(at(b.shown, func(p *page) ggui.Widget {
 			if p == nil {
 				return widget.Column()
 			}
 			return p.Widget()
 		})),
 	)
+}
+
+// button is that of an extension.
+func (b *browser) button(a ggcef.Action) ggui.Widget {
+	var face []ggui.Widget
+	if icon, err := widget.DecodeImage(a.Icon); err == nil {
+		face = append(face, widget.Image(icon).Size(16, 16))
+	} else {
+		face = append(face, widget.Text(short(a.Name)))
+	}
+	if a.Badge != "" {
+		face = append(face, widget.Text(a.Badge))
+	}
+	return ui.ButtonWith(widget.Row(face...).Space(1), func(ggui.UI) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := b.click(ctx, a.Extension); err != nil {
+				log.Print(err)
+			}
+		}()
+	}).Ghost().Disabled(!a.Enabled).Name(a.Name)
+}
+
+func short(s string) string {
+	if r := []rune(s); len(r) > 20 {
+		return string(r[:19]) + "…"
+	}
+	return s
+}
+
+// at shows what build makes of the value, without a transition to the next.
+func at[K comparable](value ggui.Readable[K], build func(K) ggui.Widget) ggui.Widget {
+	return widget.Switcher(value, build).Duration(0)
 }

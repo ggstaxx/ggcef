@@ -1,4 +1,4 @@
-# Helper protocol, version 8
+# Helper protocol, version 9
 
 The host makes a connection and starts the helper with one end of it. Losing the
 connection ends the helper. What it is depends on the system, and so does the way
@@ -56,6 +56,10 @@ Questions have an `id`, and what they are about waits for the answer:
 `withdrawn` takes the question `id` back: the page has gone, or takes input again.
 `request_close` is a `close` that the page may have the user asked about.
 `set_permission` of a profile sets what `origin` may do without being asked again.
+
+With `"fit": {"min_width", "min_height", "max_width", "max_height"}` in `create` or `adopt`
+the view is as large as its page wants. `fitted` has the `width` and `height`, each time
+they change. `committed` says that the view has gone to another page.
 
 `crashed` says that the process of the page has ended. The view stays, and `reload` or
 `load_url` starts another. DevTools answers nothing that it was asked before.

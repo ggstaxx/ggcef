@@ -125,6 +125,8 @@ pub const View = struct {
     navigations: bool,
     /// Whether the host takes what is opened in a tab or window of its own.
     popups: bool,
+    /// If the view is as large as its page: within what.
+    fit: ?Fit,
     /// Of a popup that Chromium makes.
     opener: ?popups.Opener = null,
     /// Whether the host's reference is still there, and the view in `Host.views`.
@@ -146,6 +148,7 @@ pub const View = struct {
     wheel: Wheel = .{},
 
     pub const Size = struct { width: u31, height: u31, scale: f32 = 1 };
+    pub const Fit = struct { min_width: u31, min_height: u31, max_width: u31, max_height: u31 };
     pub const max_side = 16384;
     pub const Create = struct {
         url: []const u8 = "about:blank",
@@ -156,16 +159,18 @@ pub const View = struct {
         textures: bool = false,
         navigations: bool = false,
         popups: bool = false,
+        fit: ?Fit = null,
         profile: u32 = 0,
     };
 
     pub fn init(h: *Host, id: u32, profile: *Profile, p: Create) !*View {
         const size: Size = .{ .width = p.width, .height = p.height, .scale = p.scale };
         try checkSize(size);
+        try checkFit(p.fit);
         const url = try h.gpa.dupe(u8, p.url);
         errdefer h.gpa.free(url);
         const v = try h.gpa.create(View);
-        v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations, .popups = p.popups };
+        v.* = .{ .host = h, .id = id, .profile = profile, .url = url, .size = size, .fps = p.fps, .textures = p.textures, .navigations = p.navigations, .popups = p.popups, .fit = p.fit };
         _ = ref.retain(&profile.handler);
         inline for (.{ "client", "life", "load", "display", "render", "menu", "dialog", "download", "request", "resource", "js", "permission", "observer" }) |f| ref.init(View, f, v);
         v.client.get_life_span_handler = getter("life", c.cef_life_span_handler_t);
@@ -190,6 +195,7 @@ pub const View = struct {
         v.display.on_title_change = onTitle;
         v.display.on_console_message = onConsole;
         v.display.on_cursor_change = onCursor;
+        v.display.on_auto_resize = onAutoResize;
         v.render.get_view_rect = getViewRect;
         v.render.get_screen_info = getScreenInfo;
         v.render.on_popup_show = onPopupShow;
@@ -271,6 +277,20 @@ pub const View = struct {
         if (!(s.scale >= 0.25 and s.scale <= 8)) return error.BadScale;
     }
 
+    fn checkFit(fit: ?Fit) !void {
+        const f = fit orelse return;
+        try checkSize(.{ .width = f.min_width, .height = f.min_height });
+        try checkSize(.{ .width = f.max_width, .height = f.max_height });
+        if (f.min_width > f.max_width or f.min_height > f.max_height) return error.BadSize;
+    }
+
+    fn setFit(v: *View) void {
+        const f = v.fit orelse return;
+        const least: c.cef_size_t = .{ .width = f.min_width, .height = f.min_height };
+        const most: c.cef_size_t = .{ .width = f.max_width, .height = f.max_height };
+        v.browser_host.*.set_auto_resize_enabled.?(v.browser_host, 1, &least, &most);
+    }
+
     // ---- commands ----
 
     /// Each is a method of the protocol, with its parameters.
@@ -289,6 +309,9 @@ pub const View = struct {
         pub fn adopt(v: *View, p: Adopt) !void {
             _ = try ready(v);
             try checkSize(.{ .width = p.width, .height = p.height, .scale = p.scale });
+            try checkFit(p.fit);
+            v.fit = p.fit;
+            v.setFit();
             v.fps = p.fps;
             v.textures = p.textures;
             v.navigations = p.navigations;
@@ -296,7 +319,7 @@ pub const View = struct {
             v.browser_host.*.set_windowless_frame_rate.?(v.browser_host, v.fps);
             try resize(v, .{ .width = p.width, .height = p.height, .scale = p.scale });
         }
-        const Adopt = struct { width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false, navigations: bool = false, popups: bool = false };
+        const Adopt = struct { width: u31, height: u31, scale: f32 = 1, fps: u8 = 60, textures: bool = false, navigations: bool = false, popups: bool = false, fit: ?Fit = null };
         /// Opens url beside the page, as a link its user wants in a tab.
         pub fn open_link(v: *View, p: struct { url: []const u8 }) !void {
             _ = try ready(v);
@@ -485,6 +508,7 @@ pub const View = struct {
         v.browser_host = b.*.get_host.?(b);
         v.observing = v.browser_host.*.add_dev_tools_message_observer.?(v.browser_host, ref.retain(&v.observer));
         if (v.closing) return v.close();
+        v.setFit();
         v.event("opened", .{});
         var early = v.early;
         v.early = .empty;
@@ -559,6 +583,18 @@ pub const View = struct {
     fn onCursor(self: [*c]c.cef_display_handler_t, b: Browser, _: c.cef_cursor_handle_t, kind: c.cef_cursor_type_t, _: [*c]const c.cef_cursor_info_t) callconv(.c) c_int {
         ref.release(b);
         ref.parent(View, "display", self).event("cursor", .{ .type = kind });
+        return 1;
+    }
+
+    /// The page wants another size than the view has, which was made to follow it.
+    fn onAutoResize(self: [*c]c.cef_display_handler_t, b: Browser, size: [*c]const c.cef_size_t) callconv(.c) c_int {
+        ref.release(b);
+        const v = ref.parent(View, "display", self);
+        if (size.*.width <= 0 or size.*.height <= 0) return 1;
+        v.size.width = @intCast(size.*.width);
+        v.size.height = @intCast(size.*.height);
+        v.browser_host.*.was_resized.?(v.browser_host);
+        v.event("fitted", .{ .width = v.size.width, .height = v.size.height });
         return 1;
     }
 

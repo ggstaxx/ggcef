@@ -238,6 +238,7 @@ fn onLoadStart(self: [*c]c.cef_load_handler_t, b: Browser, f: Frame, _: c.cef_tr
     const v = ref.parent(View, "load", self);
     withdrawDialog(v);
     withdrawMedia(v);
+    v.event("committed", .{});
 }
 
 fn onCrash(self: [*c]c.cef_request_handler_t, b: Browser, status: c.cef_termination_status_t, code: c_int, text: [*c]const c.cef_string_t) callconv(.c) void {

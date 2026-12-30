@@ -29,6 +29,7 @@ type window struct {
 	*ggui.WindowProbe
 	t    *testing.T
 	ctx  context.Context
+	p    *ggcef.Process
 	view *View
 	at   *ggui.StateValue[ggui.Rect] // where the page is; empty for nowhere
 	last *image.RGBA
@@ -74,7 +75,7 @@ func openWith(t *testing.T, h ggcef.Handler, body string) *window {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &window{t: t, ctx: ctx, view: v, at: ggui.State(ggui.Rct(ggui.Pt(20, 30), ggui.Sz(400, 300))), im: &composer{}}
+	w := &window{t: t, ctx: ctx, p: p, view: v, at: ggui.State(ggui.Rct(ggui.Pt(20, 30), ggui.Sz(400, 300))), im: &composer{}}
 	t.Cleanup(ggui.SetIME(func(h ggui.IMEHandler) ggui.IME { w.im.h = h; return w.im }))
 	page := v.Widget()
 	w.WindowProbe = ggui.NewWindowProbe(func() ggui.Widget {
@@ -435,3 +436,49 @@ func TestASelectOpensOverThePage(t *testing.T) {
 	w.becomes(`s.value`, `"two"`)
 	w.shows(at.X, at.Y, white)
 }
+
+func TestAViewThatFitsItsPage(t *testing.T) {
+	w := open(t, "text")
+	v, err := New(w.ctx, w.p.Default, ggcef.ViewOptions{
+		URL: `data:text/html,<!doctype html><body style="margin:0"><div style="width:200px;height:120px">`,
+		Fit: &ggcef.Fit{MinWidth: 25, MinHeight: 25, MaxWidth: 300, MaxHeight: 200},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	page := v.Widget()
+	var size ggui.Size
+	probe := ggui.NewWindowProbe(func() ggui.Widget {
+		return ggui.Custom(func(m *ggui.Mount) *measured { return &measured{page: m.Slot(page), size: &size} })
+	}, ggui.Sz(600, 500))
+	defer probe.Close()
+	fits := func(want ggui.Size) {
+		t.Helper()
+		w.until(fmt.Sprintf("of the size %v", want), func() bool {
+			probe.Step(8 * time.Millisecond)
+			var inside [2]float64
+			err := v.Eval(w.ctx, `[innerWidth, innerHeight]`, &inside)
+			return err == nil && size == want && inside == [2]float64{want.W, want.H}
+		})
+	}
+	fits(ggui.Sz(200, 120))
+	if err := v.Eval(w.ctx, `void (document.querySelector("div").style.height = "1000px")`, nil); err != nil {
+		t.Fatal(err)
+	}
+	w.until("as high as it may be", func() bool { probe.Step(8 * time.Millisecond); return size.H == 200 })
+}
+
+// measured tells how large the page wants to be.
+type measured struct {
+	page ggui.ChildSlot
+	size *ggui.Size
+}
+
+func (f *measured) Layout(lc *ggui.Layout, c ggui.Constraints) ggui.Size {
+	*f.size = lc.Measure(f.page, ggui.Constraints{MaxW: c.MaxW, MaxH: c.MaxH})
+	lc.Place(f.page, ggui.Pt(0, 0))
+	return c.Max()
+}
+
+func (f *measured) Paint(pc *ggui.Paint) { pc.Child(f.page) }

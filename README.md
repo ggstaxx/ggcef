@@ -66,6 +66,16 @@ around it. `Navigation`, `CertificateError` and `External` of `ViewOptions.Handl
 decide where a page may go, which bad certificates to go on with, and what becomes
 of a link such as `mailto:`.
 
+Unpacked extensions are loaded with `Options.Extensions`. `StartExtensions` gives those of
+a profile the tabs of the host's own window, and the host their buttons:
+
+```go
+x, err := p.Default.StartExtensions(ctx, ggcef.ExtensionHandler{OpenTab: openTab, ActivateTab: show})
+err = x.SetTabs(ctx, ggcef.Tabs{Views: tabs, Active: tab}) // whenever they change
+buttons, err := x.Actions(ctx, tab)                        // icons, badges and titles
+popup, err := x.Click(ctx, buttons[0].Extension, tab)      // a page to show, or empty
+```
+
 A page that crashes takes nothing else along, and `Reload` brings it back. If the
 helper itself ends, `Process.Done` is closed and so are all views: `Start` another in the
 same `DataDir`.

@@ -1,3 +1,9 @@
+globalThis.first = !!chrome.tabs.__ggcef; // before anything else has run
+globalThis.seen = []; // the events, as they come
+const note = (name, of) => of[name].addListener((...a) => seen.push([name, ...a]));
+for (const name of ["onCreated", "onRemoved", "onActivated", "onMoved", "onUpdated"]) note(name, chrome.tabs);
+chrome.windows.onRemoved.addListener((id) => seen.push(["windowRemoved", id]));
+
 // Answers with what the browser tells a worker of the sender's tab, and of the active one.
 chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (m.type === "active") {

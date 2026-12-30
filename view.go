@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -18,7 +19,18 @@ type ViewOptions struct {
 	// draws them with it. On Linux and Windows their pixels can not be read then;
 	// a frame may still come in memory. See StopTextures.
 	Textures bool
-	Handler  Handler
+	// Fit has the view be as large as its page wants, as the popup of an
+	// extension's action is, instead of Width and Height. Resize is not for it.
+	Fit     *Fit
+	Handler Handler
+}
+
+// Fit is how small and how large such a view may be, in logical pixels.
+type Fit struct {
+	MinWidth  int `json:"min_width"`
+	MinHeight int `json:"min_height"`
+	MaxWidth  int `json:"max_width"`
+	MaxHeight int `json:"max_height"`
 }
 
 // Handler receives what happens in a view. Its functions run one at a time on
@@ -32,12 +44,14 @@ type Handler struct {
 	// three it waits, and then gives its latest picture.
 	Frame       func(*Frame)
 	PopupHidden func()
-	URL         func(string)
-	Title       func(string)
-	Loading     func(Loading)
-	LoadError   func(LoadError)
-	Console     func(Console)
-	Cursor      func(CursorType)
+	// Fitted is told the size that ViewOptions.Fit gave the view, in logical pixels.
+	Fitted    func(width, height int)
+	URL       func(string)
+	Title     func(string)
+	Loading   func(Loading)
+	LoadError func(LoadError)
+	Console   func(Console)
+	Cursor    func(CursorType)
 	// TextInput is told whether what has the focus in the page takes text.
 	TextInput func(active bool)
 	// Composition is told where the text of SetComposition is shown.
@@ -160,11 +174,14 @@ type View struct {
 	opened chan struct{}
 	done   chan struct{}
 
-	mu    sync.Mutex
-	calls map[int64]chan cdpReply
-	last  int64
-	tabID int                  // 0 until asked for
-	asked map[uint32]*Question // those open that Question.Done tells of
+	mu         sync.Mutex
+	calls      map[int64]chan cdpReply
+	last       int64
+	tabID      int // 0 until asked for
+	url, title string
+	loading    bool
+	shimmed    bool                 // see shim
+	asked      map[uint32]*Question // those open that Question.Done tells of
 }
 
 func newView(pr *Profile, h Handler) *View {
@@ -187,6 +204,9 @@ func (o ViewOptions) params() map[string]any {
 	if o.Textures {
 		params["textures"] = true
 	}
+	if o.Fit != nil {
+		params["fit"] = o.Fit
+	}
 	if o.Handler.Navigation != nil {
 		params["navigations"] = true
 	}
@@ -196,8 +216,29 @@ func (o ViewOptions) params() map[string]any {
 	return params
 }
 
-// NewView opens a view in the profile and waits until it can be driven.
+// NewView opens a view in the profile and waits until it can be driven. The pages of
+// extensions are opened by it too, after StartExtensions.
 func (pr *Profile) NewView(ctx context.Context, o ViewOptions) (*View, error) {
+	if !strings.HasPrefix(o.URL, extensionScheme) || pr.extensions.Load() == nil {
+		return pr.newView(ctx, o)
+	}
+	url := o.URL
+	o.URL = "" // the shim has to be there before the page is
+	v, err := pr.newView(ctx, o)
+	if err != nil {
+		return nil, err
+	}
+	if err = v.shimmedFirst(ctx); err == nil {
+		err = v.navigate(ctx, url)
+	}
+	if err != nil {
+		_ = v.Close()
+		return nil, err
+	}
+	return v, nil
+}
+
+func (pr *Profile) newView(ctx context.Context, o ViewOptions) (*View, error) {
 	p := pr.p
 	v := newView(pr, o.Handler)
 	p.mu.Lock()
@@ -260,10 +301,16 @@ func (v *View) Close() error {
 // JSDialog of BeforeUnload is next, and the view stays if that is dismissed.
 func (v *View) RequestClose() error { return v.post("request_close", nil) }
 
-func (v *View) LoadURL(url string) error { return v.post("load_url", map[string]any{"url": url}) }
-func (v *View) Back() error              { return v.post("back", nil) }
-func (v *View) Forward() error           { return v.post("forward", nil) }
-func (v *View) Stop() error              { return v.post("stop", nil) }
+func (v *View) LoadURL(url string) error {
+	if strings.HasPrefix(url, extensionScheme) {
+		v.shimmedSoon()
+	}
+	return v.post("load_url", map[string]any{"url": url})
+}
+
+func (v *View) Back() error    { return v.post("back", nil) }
+func (v *View) Forward() error { return v.post("forward", nil) }
+func (v *View) Stop() error    { return v.post("stop", nil) }
 
 // StopTextures has the view give its frames in memory from now on, the present
 // one again too. It is for a host whose GPU can not use the textures after all.
@@ -394,11 +441,7 @@ func (v *View) Key(e KeyEvent) error {
 	}
 	// DevTools keys, unlike CEF's, are the same on every OS. Nobody waits for
 	// the reply.
-	v.mu.Lock()
-	v.last++
-	id := v.last
-	v.mu.Unlock()
-	return v.sendCDP(id, "", "Input.dispatchKeyEvent", params)
+	return v.postCDP("", "Input.dispatchKeyEvent", params)
 }
 
 // SetComposition shows text the input method is still composing, with the
@@ -469,6 +512,18 @@ func (v *View) cdpSession(ctx context.Context, session, method string, params, r
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// postCDP is cdpSession for what nobody waits for.
+func (v *View) postCDP(session, method string, params any) error {
+	v.mu.Lock()
+	v.last++
+	id := v.last
+	v.mu.Unlock()
+	if params == nil {
+		params = struct{}{}
+	}
+	return v.sendCDP(id, session, method, params)
 }
 
 func (v *View) sendCDP(id int64, session, method string, params any) error {
@@ -588,13 +643,43 @@ func (v *View) event(name string, params json.RawMessage) {
 		}
 	case "url":
 		var p struct{ URL string }
-		deliver(params, &p, func() { call(v.h.URL, p.URL) })
+		deliver(params, &p, func() {
+			v.mu.Lock()
+			v.url = p.URL
+			v.mu.Unlock()
+			if strings.HasPrefix(p.URL, extensionScheme) {
+				v.shimmedSoon() // it may have been led there by an extension
+			}
+			call(v.h.URL, p.URL)
+			v.tellExtensions(event{Event: "updated", URL: true})
+		})
 	case "title":
 		var p struct{ Title string }
-		deliver(params, &p, func() { call(v.h.Title, p.Title) })
+		deliver(params, &p, func() {
+			v.mu.Lock()
+			v.title = p.Title
+			v.mu.Unlock()
+			call(v.h.Title, p.Title)
+			v.tellExtensions(event{Event: "updated", Title: true})
+		})
 	case "loading":
 		var p Loading
-		deliver(params, &p, func() { call(v.h.Loading, p) })
+		deliver(params, &p, func() {
+			call(v.h.Loading, p)
+			v.mu.Lock()
+			v.loading = p.Loading
+			v.mu.Unlock()
+			v.tellExtensions(event{Event: "updated", Status: status(p.Loading)})
+		})
+	case "committed":
+		v.tellExtensions(event{Event: "committed"})
+	case "fitted":
+		var p struct{ Width, Height int }
+		deliver(params, &p, func() {
+			if v.h.Fitted != nil {
+				v.h.Fitted(p.Width, p.Height)
+			}
+		})
 	case "load_error":
 		var p LoadError
 		deliver(params, &p, func() { call(v.h.LoadError, p) })
@@ -644,6 +729,19 @@ func (v *View) event(name string, params json.RawMessage) {
 	case "context_menu":
 		v.askContextMenu(params)
 	}
+}
+
+func (v *View) tellExtensions(e event) {
+	if x := v.profile.extensions.Load(); x != nil {
+		x.viewEvent(v, e)
+	}
+}
+
+// shows is the page of the view.
+func (v *View) shows() (url, title string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.url, v.title
 }
 
 func deliver(b json.RawMessage, p any, f func()) {

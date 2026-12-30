@@ -2,7 +2,6 @@ package ggcef
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -217,111 +216,6 @@ func TestTheHelperEndsWithItsHost(t *testing.T) {
 	}
 }
 
-type probe struct {
-	ID     string `json:"id"`
-	Stored string `json:"stored"`
-	Tab    *struct {
-		ID     int    `json:"id"`
-		URL    string `json:"url"`
-		Active bool   `json:"active"`
-	} `json:"tab"`
-}
-
-func TestAnExtensionRunsInAView(t *testing.T) {
-	dir, err := filepath.Abs("testdata/ext-probe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, p := startHelper(t, Options{Extensions: []string{dir}})
-	url := serve(t, `<title>page</title>`)
-	page, err := p.Default.NewView(ctx, ViewOptions{URL: url, Width: 400, Height: 300})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got probe
-	eventually(ctx, t, page, `document.documentElement.dataset.probe ? JSON.parse(document.documentElement.dataset.probe) : null`, &got)
-	if got.Stored != url {
-		t.Errorf("the worker stored %q, not %q", got.Stored, url)
-	}
-	pageID, err := page.TabID(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Tab == nil || got.Tab.ID != pageID {
-		t.Fatalf("the worker was told of tab %+v, not %d", got.Tab, pageID)
-	}
-	titles := make(chan string, 100)
-	other, err := p.Default.NewView(ctx, ViewOptions{URL: serve(t, `<title>other</title>`), Width: 400, Height: 300, Handler: Handler{
-		Title: func(s string) { titles <- s },
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	receive(ctx, t, "title", titles, func(s string) bool { return s == "other" }) // the queries below look for it
-	otherID, err := other.TabID(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: page}); err != nil {
-		t.Fatal(err)
-	}
-	popup, err := p.Default.NewExtensionView(ctx, ViewOptions{
-		URL: "chrome-extension://" + got.ID + "/popup.html", Width: 300, Height: 200,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ready bool
-	eventually(ctx, t, popup, `document.title === "probe popup" || null`, &ready)
-	for _, c := range []struct{ js, want string }{
-		{`chrome.tabs.query({}).then(t => t.map(t => t.index))`, `[0,1]`},
-		{`chrome.tabs.query({active: true, currentWindow: true}).then(t => t.map(t => t.title))`, `["page"]`},
-		{`new Promise(r => chrome.tabs.query({active: false}, t => r(t.map(t => t.title))))`, `["other"]`},
-		{`chrome.tabs.query({url: "http://127.0.0.1/*", title: "pa?e"}).then(t => t.length)`, `1`},
-		{`chrome.tabs.query({url: "https://*/*"}).then(t => t.length)`, `0`},
-		{`chrome.windows.getCurrent({populate: true}).then(w => w.tabs.length)`, `2`},
-		{fmt.Sprintf(`chrome.tabs.sendMessage(%d, "title")`, pageID), `"page"`},
-		{fmt.Sprintf(`chrome.scripting.executeScript({target: {tabId: %d}, func: () => document.title}).then(r => r[0].result)`, otherID), `"other"`},
-	} {
-		var r json.RawMessage
-		if err := popup.Eval(ctx, c.js, &r); err != nil || string(r) != c.want {
-			t.Errorf("%s = %s, %v; want %s", c.js, r, err, c.want)
-		}
-	}
-
-	const active = `chrome.tabs.query({active: true, currentWindow: true}).then(t => t.map(t => t.title).join())`
-	const workers = `chrome.runtime.sendMessage({type: "active"})`
-	seen := func(want string) {
-		t.Helper()
-		for _, js := range []string{active, workers} {
-			var r string
-			if err := popup.Eval(ctx, js, &r); err != nil || r != want {
-				t.Errorf("%s = %q, %v; want %q", js, r, err, want)
-			}
-		}
-	}
-	seen("page")
-	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{other, page}, Active: other}); err != nil {
-		t.Fatal(err)
-	}
-	seen("other")
-	if err := popup.CDP(ctx, "Page.reload", nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	eventually(ctx, t, popup, `document.readyState === "complete" && !!chrome.tabs.__ggcef || null`, &ready)
-	seen("other")
-
-	// A worker that is stopped starts again when it is next needed.
-	for _, method := range []string{"ServiceWorker.enable", "ServiceWorker.stopAllWorkers"} {
-		if err := popup.CDP(ctx, method, nil, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var again bool
-	eventually(ctx, t, popup, workers+`.then(r => r === "other" || null)`, &again)
-}
-
 // TestPublishedExtensions opens the popups of the unpacked extensions in
 // GGCEF_TEST_EXTENSIONS over a page and leaves pictures of both beside them.
 // GGCEF_TEST_EXTENSIONS_SEE lists those whose popup names the page's host.
@@ -338,18 +232,6 @@ func TestPublishedExtensions(t *testing.T) {
 }
 
 func testPublished(t *testing.T, dir string) {
-	var manifest struct {
-		Action struct {
-			Popup string `json:"default_popup"`
-		} `json:"action"`
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(b, &manifest); err != nil {
-		t.Fatal(err)
-	}
 	ctx, p := startHelper(t, Options{Extensions: []string{dir}})
 	console := func(who string) func(Console) {
 		return func(c Console) { t.Logf("%s console[%d]: %.300s (%s:%d)", who, c.Level, c.Message, c.Source, c.Line) }
@@ -362,11 +244,24 @@ func testPublished(t *testing.T, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Default.SetTabs(ctx, Tabs{Views: []*View{page}, Active: page}); err != nil {
+	x, err := p.Default.StartExtensions(ctx, ExtensionHandler{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	popup, err := p.Default.NewExtensionView(ctx, ViewOptions{
-		URL: "chrome-extension://" + unpackedID(dir) + "/" + manifest.Action.Popup, Width: 400, Height: 600,
+	if err := x.SetTabs(ctx, Tabs{Views: []*View{page}, Active: page}); err != nil {
+		t.Fatal(err)
+	}
+	actions, err := x.Actions(ctx, page)
+	if err != nil || len(actions) != 1 {
+		t.Fatalf("the actions are %+v, %v", actions, err)
+	}
+	t.Logf("%s: %q, badge %q, icon of %d bytes", actions[0].Name, actions[0].Title, actions[0].Badge, len(actions[0].Icon))
+	url, err := x.Click(ctx, actions[0].Extension, page)
+	if err != nil || url == "" {
+		t.Fatalf("a click opens %q, %v", url, err)
+	}
+	popup, err := p.Default.NewView(ctx, ViewOptions{
+		URL: url, Width: 25, Height: 25, Fit: &Fit{MinWidth: 25, MinHeight: 25, MaxWidth: 800, MaxHeight: 600},
 		Handler: Handler{Console: console("popup")},
 	})
 	if err != nil {
@@ -391,18 +286,4 @@ func testPublished(t *testing.T, dir string) {
 			t.Error("the popup does not know the page")
 		}
 	}
-}
-
-// unpackedID is the id Chromium derives from the path of an extension without a key.
-func unpackedID(dir string) string {
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		panic(err)
-	}
-	sum := sha256.Sum256([]byte(real))
-	id := make([]byte, 0, 32)
-	for _, b := range sum[:16] {
-		id = append(id, 'a'+b>>4, 'a'+b&15)
-	}
-	return string(id)
 }
